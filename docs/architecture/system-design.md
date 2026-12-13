@@ -1,0 +1,275 @@
+# Pulsar Engine system design
+
+This document records the intended architecture. The initial Rust library has
+no engine subsystems or third-party dependencies.
+
+## Design principles
+
+Pulsar Engine serves the Pulsar RPG. Base new capabilities on concrete game
+and content creation needs. Keep ownership explicit, give each subsystem a
+clear responsibility, and keep implementation details local to that subsystem.
+The [Rust coding standards](../code-standards/rust.md) describe how these
+principles apply to resource lifetimes and access.
+
+## Host, Runtime, and Game Module
+
+The Engine Host runs the application. The Engine Runtime provides services
+through the Engine API. The Game Module implements the rules of Pulsar and
+uses those services to work with game content.
+
+```text
+Engine Host / Launcher
+  ├── starts and stops ──► Engine Runtime
+  └── loads and manages ─► Game Module (game.dll / libgame.so)
+
+Game Module ──► Engine API ──► Engine Runtime
+                                 ├── Rendering
+                                 ├── Physics
+                                 ├── Audio
+                                 ├── Input
+                                 └── Resource management
+                                       └── Virtual File System (VFS)
+                                             ├── Loose assets
+                                             └── Asset packages
+```
+
+The first diagram shows lifecycle responsibilities. The second traces
+service requests, including the path to game content.
+
+### Engine Host / Launcher
+
+The Host is the primary executable and application entry point. It reads
+startup configuration and command-line arguments, initializes the Runtime,
+loads the Game Module, and coordinates game initialization. It owns the main
+loop and coordinates shutdown of the game, module, and Runtime. The Host
+controls when the game runs. The Game Module decides what happens in the game.
+
+### Engine Runtime
+
+The Runtime owns the infrastructure shared by the game and development tools.
+It has no dependency on concrete game entities, gameplay rules, narrative
+systems, or specific content. Each subsystem owns its implementation state and
+exposes only the operations and results its consumers need.
+
+| Subsystem | Owns | Interface responsibilities |
+| --- | --- | --- |
+| Rendering | Graphics device state and rendering resources | Accept scene draw data and render frames. |
+| Physics | Simulation state, physical objects, and collision data | Accept physical interactions and report simulation results. |
+| Audio | Playback state and audio backend resources | Control playback and report its state. |
+| Input | Input state derived from platform events | Expose input changes and current state to the game. |
+| Resource management | Loaded asset lifetimes and the VFS | Resolve logical asset requests, load resources, and provide handles. |
+
+Subsystems exchange data through their interfaces. For example, audio can
+request a sound asset through resource management without knowing its physical
+location. The Game Module decides which in-game event should play that sound.
+
+### Engine API and module compatibility
+
+The Engine API is the Game Module's only route to Runtime services. Keep
+Runtime internals and third-party types behind that boundary. Prefer
+lightweight handles for engine-owned objects. Each operation must specify
+who owns its inputs and results, how long borrowed data and handles remain
+valid, and who releases resources. Avoid shared ownership and interior
+mutability unless the access requirements justify them.
+
+The API defines the available operations. The application binary interface
+(ABI) determines how separately built binaries exchange calls and data.
+Rust has no stable native ABI, so the design cannot assume that Rust trait
+objects or native Rust data layouts are compatible across the module boundary.
+Allow for API versioning and compatibility checks before the Host starts
+the game. The details of version negotiation and validation remain open.
+
+The Engine API has two layers. Both must preserve each operation's
+ownership, lifetime, and behavioral contracts.
+
+- The C-compatible ABI defines the binary interoperability boundary between
+  the Engine Runtime and the Game Module. Calls across the dynamic library
+  boundary must use versioned function tables and types with explicitly
+  defined, C-compatible binary representations. Use opaque or generational
+  handles for engine-owned objects.
+- The Engine SDK provides a safe, idiomatic, strongly typed Rust API on top
+  of the C ABI. Game code should normally use the Rust SDK and leave direct
+  ABI calls to the SDK. Both paths go through the Engine API.
+
+Rust trait objects, owned strings, collections, and other Rust types without
+a stable binary representation must never cross the boundary directly.
+Keep C ABI requirements local to that boundary. Runtime subsystems continue
+to use idiomatic Rust internally.
+
+The interface must support version checks when loading a Game Module,
+including on a future reload.
+
+### Game Module
+
+The Host dynamically loads `game.dll` on Windows or `libgame.so` on Linux.
+The module defines game entities and their behavior, character logic,
+gameplay mechanics and rules, world simulation, quests, dialogue, narrative
+systems, interactions, and events. It accesses engine functionality through
+the Engine API and requests game content by logical name.
+
+Keep module lifetimes explicit so future reloading remains possible. Before
+unloading a module, callers must finish calls into it and release objects
+that require its code for cleanup. Callbacks and references into the module
+must cease to be usable when it unloads. Hot reload and state transfer are
+outside the current scope.
+
+## Game content and the Virtual File System
+
+Game content is data, separate from the Game Module's executable logic.
+All game content access by the game, Runtime subsystems, and standalone tools
+goes through the engine's Virtual File System (VFS). Resource management
+uses the VFS to resolve a single logical asset namespace across storage
+backends. The VFS knows where the bytes reside. Resource loaders know how
+to interpret them.
+
+| Backend | Storage | Intended use |
+| --- | --- | --- |
+| Loose assets | Individual files on the filesystem | Development, authoring, debugging, and rapid iteration |
+| Asset packages | Archived collections of assets | Future distribution and production builds |
+
+Both backends can coexist. For example, a map can refer to
+`audio/doors/open.ogg` throughout development and distribution. Moving the
+sound into a package leaves the map, game code, audio subsystem, and sound
+loader unchanged. Additional backends should fit behind the same VFS interface.
+How to resolve duplicate logical names across mounts remains open.
+
+## Scene entities
+
+The scene owns its entities. The Game Module defines their concrete types.
+Each entity is a self-contained game object with its own state and behavior.
+Three mechanisms support this object-oriented model in Rust.
+
+- **Traits** define behavioral contracts. Code that works with different kinds
+  of entities can invoke common behavior through a trait.
+- **Composition** lets an entity reuse state and behavior by owning smaller
+  values and delegating work to them. A door and a chest might each own a
+  lock. Neither needs to inherit from a common lockable base class.
+- **Generational handles** identify individual entities and represent
+  persistent relationships between them. A handle does not keep its target
+  alive.
+
+A conventional entity component system (ECS) is outside the primary scene
+model. Subsystems can still organize their own data for efficient batch
+processing. For example, the renderer can group draw data by material without
+dictating how game entities store their state.
+
+### Resolving a relationship
+
+A generational handle identifies a storage slot and the generation of its
+occupant. The scene checks both when resolving a handle. A successful lookup
+provides a temporary borrow. A vacant slot or a generation mismatch means the
+target is gone.
+
+For example, a switch stores a handle to a door. When the door is removed,
+the scene invalidates that generation. If a chest later occupies the same slot,
+the switch's old handle fails to resolve. The switch can then treat its target
+as missing without retaining a reference to the removed door or activating
+the chest.
+
+## Subsystem boundaries
+
+Keep third-party APIs behind engine interfaces where doing so isolates a
+subsystem's implementation. The following stack describes the planned
+responsibilities of each technology.
+
+| Technology | Responsibility |
+| --- | --- |
+| Rust | Primary implementation language for the engine and tools |
+| Rapier | Physics simulation and collision detection inside the physics subsystem |
+| wgpu | Graphics API and rendering infrastructure |
+| winit | Window management and platform events |
+| Kira | Audio playback and management |
+| egui | User interfaces for development tools |
+| linkme | Distributed registration of game entity types for the map editor |
+| glam | Mathematical primitives and operations |
+| serde | Serialization and deserialization |
+
+### Rendering
+
+The rendering subsystem must use Forward+ Rendering as its primary pipeline.
+The initial implementation may use conventional Forward Rendering as a
+temporary step toward Forward+.
+
+Deferred Rendering must not serve as the primary pipeline. Do not introduce
+traditional deferred shading or require a full G-buffer. Auxiliary passes
+and intermediate buffers are permitted when they have a technical
+justification and remain compatible with Forward+.
+
+### Physics
+
+The physics subsystem owns the Rapier simulation and exposes engine-defined
+interfaces for physical objects and interactions. Entities use those interfaces
+to describe physical objects, request changes, and receive collision results.
+
+For example, when a door moves, game code passes the door's physics handle
+to the Engine API. The physics subsystem resolves the handle, updates Rapier,
+and translates any resulting collision information into engine terms.
+Rapier body and collider handles, simulation data, and event
+types stay inside the physics integration. Game entities, tools, and unrelated
+subsystems must be able to use physics without importing Rapier.
+
+## Development tools
+
+Build standalone applications with `egui`. Follow the workflow conventions of
+professional digital content creation (DCC) and computer-aided design (CAD)
+tools. Each application should organize its views, selection controls, and
+property editing around one authoring task.
+
+| Application | Authoring workflow |
+| --- | --- |
+| Map editor | Create and edit maps and scenes, place entities, and configure their properties. |
+| Material editor | Create, configure, edit, and preview materials. |
+| Model editor (optional) | Inspect, configure, or edit model assets if future workflows justify a dedicated application. |
+
+Tools can share engine libraries, rendering infrastructure, and common UI
+controls. Each must run independently. Keep tool-specific behavior in the
+application that needs it and avoid a monolithic engine editor.
+
+### Game entity registration in the map editor
+
+The map editor needs to discover which entity types the game provides. A
+type registration describes what the editor can construct. A generational
+handle identifies one instance after it enters a scene.
+
+1. The engine defines a registration contract for entity metadata and a
+   constructor compatible with the entity trait.
+2. Each game-defined entity type contributes a registration alongside its
+   implementation using a `linkme` distributed slice.
+3. The editor discovers the registrations and uses their metadata to list
+   placeable entity types. The editor needs no hand-maintained list of types.
+4. When the author places an entity, the editor requests construction with
+   the chosen configuration. The scene takes ownership of the entity and
+   assigns a generational handle.
+
+Treat each `linkme` slice as local to the binary that links the registrations.
+Loading the Game Module does not guarantee that its entries appear in the
+editor's slice. Two integration options remain open for the standalone editor.
+
+| Option | Discovery and construction | Trade-off |
+| --- | --- | --- |
+| Link game registrations into the editor | The editor enumerates its own slice and invokes the linked constructors. | Direct access is simple, but changing the linked types requires rebuilding the editor and keeping it in sync with the game. |
+| Load the Game Module in the editor | The module enumerates its slice and exposes metadata and construction operations through an explicit, compatible interface. | The editor can use a separate game build, but must validate compatibility and respect module lifetimes. |
+
+In the dynamic option, the editor must stop using module-owned metadata,
+constructors, and instances before unloading the module. The entity trait
+defines behavior within Rust code. How the editor requests that behavior
+across the module boundary remains an open question.
+
+## Decisions requiring human approval
+
+Evaluate the following choices under the [project approval workflow](../../AGENTS.md)
+before implementation.
+
+- **Module boundary** — Review concrete C ABI and Rust SDK designs.
+  Specify how the Host and module validate versions, exchange data, and
+  release resources across the boundary.
+- **Map editor integration** — Choose how the standalone editor discovers
+  registrations and requests construction. Check that the design preserves
+  scene ownership and permits safe module teardown.
+- **Asset storage** — Choose the package format, compression strategy,
+  indexing mechanism, and mount behavior, including precedence when two
+  backends provide the same logical asset.
+- **Rendering architecture** — Replacing or fundamentally changing the
+  [Forward+ pipeline](#rendering) requires explicit human approval. The
+  proposal must provide a detailed technical rationale, describe the
+  alternatives, and compare their trade-offs.
