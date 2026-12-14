@@ -159,9 +159,10 @@ Both backends can coexist. For example, a map can refer to
 sound into a package leaves the map, game code, audio subsystem, and sound
 loader unchanged. Additional backends should fit behind the same VFS interface.
 
-The Runtime owns a read-only VFS that starts with no mounts. Standalone tools
-can create their own VFS without creating a Runtime. Each loose asset mount
-maps an existing directory to the root of the same logical namespace. The VFS
+The Runtime's resource manager owns a read-only VFS that starts with no
+mounts. Standalone tools can create their own resource manager or VFS
+without creating a Runtime. Each loose asset mount maps an existing directory
+to the root of the same logical namespace. The VFS
 searches the most recently mounted directory first and uses the first match.
 Only a filesystem `NotFound` error allows the search to continue. Other
 errors, including a match for a directory or a special file, stop the lookup.
@@ -172,6 +173,21 @@ Filename matching follows the filesystem's case rules. The VFS checks that
 the resolved file is inside its mount before reading it into an owned byte
 buffer. Mounts are intended for trusted local content because resolution and
 reading are separate filesystem operations.
+
+### Loaded resources
+
+The resource manager reads assets synchronously through the VFS. Each
+resource type defines how to decode the owned byte buffer. Raw bytes can
+also be loaded directly. The manager stores one loaded value per exact
+logical path and resource type. A repeated load returns the same typed
+handle while that value is loaded. A read or decode failure leaves the
+cache unchanged and can be retried.
+
+Callers resolve a handle through its manager to borrow the resource.
+Handles can be copied without extending the resource's lifetime. Explicit
+unload releases the resource and invalidates its handles. Dropping the
+manager releases all of its resources. A new mount or file edit affects
+the next cache miss. To reread a cached asset, unload it and load it again.
 
 ## Scene entities
 
