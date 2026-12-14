@@ -1,10 +1,14 @@
-//! GPU initialization and presentation for a native window.
+//! GPU initialization, drawing, and presentation for a native window.
+
+mod triangle;
 
 use std::error::Error;
 use std::fmt::Debug;
 use std::sync::{Arc, mpsc};
 
 pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+
+use self::triangle::Triangle;
 
 type RenderError = Box<dyn Error + Send + Sync>;
 
@@ -150,21 +154,26 @@ impl Renderer {
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Background commands"),
+                label: Some("Frame commands"),
             });
-        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Clear background"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(BACKGROUND),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        }));
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Forward pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(BACKGROUND),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            self.gpu
+                .triangle
+                .draw(&self.gpu.device, texture.texture.format(), &mut pass);
+        }
         self.gpu.queue.submit([encoder.finish()]);
         self.gpu.check_error()?;
         before_present();
@@ -185,6 +194,7 @@ enum Frame {
 }
 
 struct Gpu {
+    triangle: Triangle,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -215,7 +225,9 @@ impl Gpu {
             let _ = report_error.send(error);
         }));
 
+        let triangle = Triangle::new(&device, &queue);
         Ok(Self {
+            triangle,
             adapter,
             device,
             queue,

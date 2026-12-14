@@ -13,5 +13,5 @@ engine-renderer = { path = "engine/renderer" }
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 pollster = "1.0.3"
 raw-window-handle = { version = "0.6.2", features = ["alloc"] }
-wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "metal", "gles", "vulkan"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "metal", "gles", "vulkan", "wgsl"] }
 winit = "0.30.13"

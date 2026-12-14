@@ -242,11 +242,16 @@ responsibilities of each technology.
 
 ### Rendering
 
-The current renderer clears the window surface to a constant color and
-presents the frame on demand. A size change invalidates the surface
-configuration. Zero-sized and occluded windows skip drawing. Rendering
-reconfigures an outdated surface and recreates a lost surface, replacing the
-device when it is lost or its adapter cannot present to the new surface.
+The current renderer clears the window surface to a constant color, draws a
+colored triangle from a vertex buffer in a single forward pass, and presents
+the frame on demand. The renderer owns the embedded WGSL shader and the GPU
+resources. It reuses the graphics pipeline while the device and surface format
+stay the same.
+
+A size change invalidates the surface configuration. Zero-sized and occluded
+windows skip drawing. Rendering reconfigures an outdated surface and recreates
+a lost surface, replacing the device and its resources when the device is lost
+or its adapter cannot present to the new surface.
 
 The rendering subsystem must use Forward+ Rendering as its primary pipeline.
 The initial implementation may use conventional Forward Rendering as a

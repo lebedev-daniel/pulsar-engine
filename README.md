@@ -6,8 +6,8 @@ tools. The goal is to keep both efficient, maintainable, and easy to extend as
 the game evolves.
 
 The Cargo workspace contains the Engine Host, Engine Runtime, and Rendering
-Subsystem. The Host opens a window and the renderer displays a constant
-background through `wgpu`.
+Subsystem. The Host opens a window and the renderer draws a colored triangle
+over a constant background through `wgpu`.
 
 ## Getting started
 
