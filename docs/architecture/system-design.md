@@ -158,7 +158,20 @@ Both backends can coexist. For example, a map can refer to
 `audio/doors/open.ogg` throughout development and distribution. Moving the
 sound into a package leaves the map, game code, audio subsystem, and sound
 loader unchanged. Additional backends should fit behind the same VFS interface.
-How to resolve duplicate logical names across mounts remains open.
+
+The Runtime owns a read-only VFS that starts with no mounts. Standalone tools
+can create their own VFS without creating a Runtime. Each loose asset mount
+maps an existing directory to the root of the same logical namespace. The VFS
+searches the most recently mounted directory first and uses the first match.
+Only a filesystem `NotFound` error allows the search to continue. Other
+errors, including a match for a directory or a special file, stop the lookup.
+
+Logical asset paths use `/` between nonempty relative components. Dot and
+parent components, backslashes, colons, and null characters are invalid.
+Filename matching follows the filesystem's case rules. The VFS checks that
+the resolved file is inside its mount before reading it into an owned byte
+buffer. Mounts are intended for trusted local content because resolution and
+reading are separate filesystem operations.
 
 ## Scene entities
 
@@ -300,8 +313,8 @@ before implementation.
   registrations and requests construction. Check that the design preserves
   scene ownership and permits safe module teardown.
 - **Asset storage** — Choose the package format, compression strategy,
-  indexing mechanism, and mount behavior, including precedence when two
-  backends provide the same logical asset.
+  indexing mechanism, and how package mounts interact with loose asset mounts,
+  including precedence across backends.
 - **Rendering architecture** — Replacing or fundamentally changing the
   [Forward+ pipeline](#rendering) requires explicit human approval. The
   proposal must provide a detailed technical rationale, describe the
