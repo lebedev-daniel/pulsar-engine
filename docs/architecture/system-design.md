@@ -262,6 +262,36 @@ traditional deferred shading or require a full G-buffer. Auxiliary passes
 and intermediate buffers are permitted when they have a technical
 justification and remain compatible with Forward+.
 
+#### GPU geometry storage
+
+The rendering subsystem must use a Paged Mega Buffer architecture as its
+primary approach to GPU geometry storage and keep it compatible with Forward+.
+The renderer manages expandable pools of independently allocated GPU buffer
+pages. Each page supports suballocation and reuse of memory regions for
+compatible geometry. The design may use independent vertex and index buffer
+pages or paired geometry pages. Separate pools may serve different vertex
+layouts, index formats, usage requirements, or update frequencies when
+technically justified.
+
+The renderer must be able to add pages while existing geometry retains its
+physical location. It must support reclaiming unused pages once their
+resources are no longer referenced and the GPU has finished using them. The
+design must account for GPU buffer size limits, alignment, fragmentation,
+oversized allocations, resource lifetimes, and GPU synchronization.
+
+Meshes use stable generational handles independent of their physical GPU
+memory locations. The renderer tracks page identifiers, offsets, ranges,
+and allocation sizes for each mesh. The rendering subsystem exclusively
+owns and manages GPU geometry allocations and keeps allocation details and
+`wgpu` types internal. Resource management owns loaded asset lifetimes and
+provides asset handles.
+
+GPU buffer pages are independent of spatial world partitions and streaming
+chunks. Multiple world regions can reuse the same geometry allocations. The
+renderer must support grouping draw commands by compatible buffer pages,
+pipelines, and materials. The architecture must accommodate future resource
+streaming, instancing, batching, indirect drawing, and GPU-driven rendering.
+
 ### Physics
 
 The physics subsystem owns the Rapier simulation and exposes engine-defined
@@ -340,3 +370,8 @@ before implementation.
   [Forward+ pipeline](#rendering) requires explicit human approval. The
   proposal must provide a detailed technical rationale, describe the
   alternatives, and compare their trade-offs.
+- **GPU geometry allocation** — Review the
+  [Paged Mega Buffer design](#gpu-geometry-storage), including page sizes,
+  allocation algorithms, growth policies, reclamation strategies,
+  defragmentation, and concrete memory layouts. These choices require
+  explicit human approval before implementation.
