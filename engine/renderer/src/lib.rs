@@ -1,5 +1,6 @@
 //! GPU initialization, drawing, and presentation for a native window.
 
+mod geometry;
 mod triangle;
 
 use std::error::Error;
@@ -8,6 +9,7 @@ use std::sync::{Arc, mpsc};
 
 pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+use self::geometry::GeometryStore;
 use self::triangle::Triangle;
 
 type RenderError = Box<dyn Error + Send + Sync>;
@@ -122,6 +124,7 @@ impl Renderer {
             .ok_or("Rendering surface is unavailable")?;
         self.gpu.device.poll(wgpu::PollType::Poll)?;
         self.gpu.check_error()?;
+        self.gpu.geometry.collect_completed();
         if self.configured_size != Some(self.size) {
             let config = surface
                 .get_default_config(&self.gpu.adapter, self.size.0, self.size.1)
@@ -170,11 +173,16 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            self.gpu
-                .triangle
-                .draw(&self.gpu.device, texture.texture.format(), &mut pass);
+            self.gpu.triangle.draw(
+                &self.gpu.device,
+                texture.texture.format(),
+                &self.gpu.geometry,
+                &mut pass,
+            )?;
         }
-        self.gpu.queue.submit([encoder.finish()]);
+        if self.gpu.queue.submit([encoder.finish()]).is_some() {
+            self.gpu.geometry.on_submitted(&self.gpu.queue);
+        }
         self.gpu.check_error()?;
         before_present();
         self.gpu.queue.present(texture);
@@ -195,6 +203,7 @@ enum Frame {
 
 struct Gpu {
     triangle: Triangle,
+    geometry: GeometryStore,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -225,9 +234,11 @@ impl Gpu {
             let _ = report_error.send(error);
         }));
 
-        let triangle = Triangle::new(&device, &queue);
+        let mut geometry = GeometryStore::new(&device)?;
+        let triangle = Triangle::new(&device, &queue, &mut geometry)?;
         Ok(Self {
             triangle,
+            geometry,
             adapter,
             device,
             queue,
