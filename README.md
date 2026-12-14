@@ -5,13 +5,14 @@ The game's requirements guide the design of the runtime and its content creation
 tools. The goal is to keep both efficient, maintainable, and easy to extend as
 the game evolves.
 
-The project currently contains a library skeleton and design documentation.
-Engine subsystems and tools are still in the planning stage.
+The Cargo workspace contains the Engine Host, Engine Runtime, and Rendering
+Subsystem. The Host opens a window and the renderer displays a constant
+background through `wgpu`.
 
 ## Getting started
 
-Use a Rust toolchain that supports the 2024 edition. Run `cargo check` from the
-project root to verify the library builds.
+Use a current stable Rust toolchain. Run `cargo check --workspace` from the
+project root to check all three crates.
 
 ## Documentation
 

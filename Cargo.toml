@@ -1,7 +1,16 @@
-[package]
-name = "pulsar-engine"
+[workspace]
+members = ["engine/host", "engine/runtime", "engine/renderer"]
+default-members = ["engine/host"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+engine-runtime = { path = "engine/runtime" }
+engine-renderer = { path = "engine/renderer" }
+pollster = "1.0.3"
+raw-window-handle = { version = "0.6.2", features = ["alloc"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "metal", "gles", "vulkan"] }
 winit = "0.30.13"

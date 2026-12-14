@@ -1,0 +1,233 @@
+//! GPU initialization and presentation for a native window.
+
+use std::error::Error;
+use std::fmt::Debug;
+use std::sync::{Arc, mpsc};
+
+pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+
+type RenderError = Box<dyn Error + Send + Sync>;
+
+const BACKGROUND: wgpu::Color = wgpu::Color {
+    r: 0.025,
+    g: 0.04,
+    b: 0.07,
+    a: 1.0,
+};
+
+/// Owns the graphics resources for a single window.
+pub struct Renderer {
+    surface: Option<wgpu::Surface<'static>>,
+    gpu: Gpu,
+    instance: wgpu::Instance,
+    // Keep a provider for recreation after the previous surface is dropped.
+    window: Arc<dyn HasWindowHandle + Send + Sync>,
+    size: (u32, u32),
+    configured_size: Option<(u32, u32)>,
+}
+
+impl Renderer {
+    /// The display must be the same connection that created the window.
+    pub fn new(
+        window: Arc<impl HasWindowHandle + Send + Sync + 'static>,
+        display: impl HasDisplayHandle + Debug + Send + Sync + 'static,
+    ) -> Result<Self, RenderError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(display),
+        ));
+        let surface = instance.create_surface(wgpu::SurfaceTarget::from_window_without_display(
+            Arc::clone(&window),
+        ))?;
+        let gpu = Gpu::new(&instance, &surface)?;
+
+        Ok(Self {
+            surface: Some(surface),
+            gpu,
+            instance,
+            window,
+            size: (0, 0),
+            configured_size: None,
+        })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let size = (width, height);
+        if self.size != size {
+            self.size = size;
+            self.configured_size = None;
+        }
+    }
+
+    pub fn render_frame(&mut self, mut before_present: impl FnMut()) -> Result<(), RenderError> {
+        if self.size.0 == 0 || self.size.1 == 0 {
+            return Ok(());
+        }
+
+        // An event-driven host may not get another redraw after a transient failure.
+        // Try once more without starting a redraw loop.
+        for attempt in 0..2 {
+            let frame = self.draw_frame(&mut before_present);
+            let device_lost = self.gpu.device_lost.try_recv().ok();
+            let surface_lost = matches!(frame, Ok(Frame::SurfaceLost));
+
+            if let Some(reason) = device_lost.as_deref()
+                && attempt == 1
+            {
+                return Err(
+                    format!("Graphics device lost while retrying the frame: {reason}").into(),
+                );
+            }
+            if device_lost.is_none() {
+                match frame? {
+                    Frame::Finished => return Ok(()),
+                    Frame::Retry => continue,
+                    Frame::SurfaceLost => {}
+                }
+            }
+
+            if surface_lost {
+                self.recreate_surface()?;
+            }
+            let surface = self
+                .surface
+                .as_ref()
+                .ok_or("Rendering surface is unavailable")?;
+            if device_lost.is_some() || !self.gpu.adapter.is_surface_supported(surface) {
+                self.gpu = Gpu::new(&self.instance, surface)?;
+                self.configured_size = None;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn recreate_surface(&mut self) -> Result<(), RenderError> {
+        self.configured_size = None;
+        // Release the previous swapchain before attaching another to the same window.
+        drop(self.surface.take());
+        self.surface = Some(self.instance.create_surface(
+            wgpu::SurfaceTarget::from_window_without_display(Arc::clone(&self.window)),
+        )?);
+        Ok(())
+    }
+
+    fn draw_frame(&mut self, before_present: impl FnOnce()) -> Result<Frame, RenderError> {
+        let surface = self
+            .surface
+            .as_ref()
+            .ok_or("Rendering surface is unavailable")?;
+        self.gpu.device.poll(wgpu::PollType::Poll)?;
+        self.gpu.check_error()?;
+        if self.configured_size != Some(self.size) {
+            let config = surface
+                .get_default_config(&self.gpu.adapter, self.size.0, self.size.1)
+                .ok_or("The graphics adapter cannot present to this surface")?;
+            surface.configure(&self.gpu.device, &config);
+            self.gpu.check_error()?;
+            self.configured_size = Some(self.size);
+        }
+
+        let (texture, suboptimal) = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture) => (texture, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => (texture, true),
+            wgpu::CurrentSurfaceTexture::Timeout => return Ok(Frame::Retry),
+            wgpu::CurrentSurfaceTexture::Occluded => return Ok(Frame::Finished),
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.configured_size = None;
+                return Ok(Frame::Retry);
+            }
+            wgpu::CurrentSurfaceTexture::Lost => return Ok(Frame::SurfaceLost),
+            wgpu::CurrentSurfaceTexture::Validation => {
+                self.gpu.check_error()?;
+                return Err("Surface texture acquisition failed validation".into());
+            }
+        };
+
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Background commands"),
+            });
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Clear background"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(BACKGROUND),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+        self.gpu.queue.submit([encoder.finish()]);
+        self.gpu.check_error()?;
+        before_present();
+        self.gpu.queue.present(texture);
+        self.gpu.check_error()?;
+
+        if suboptimal {
+            self.configured_size = None;
+        }
+        Ok(Frame::Finished)
+    }
+}
+
+enum Frame {
+    Finished,
+    Retry,
+    SurfaceLost,
+}
+
+struct Gpu {
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    device_lost: mpsc::Receiver<String>,
+    errors: mpsc::Receiver<wgpu::Error>,
+}
+
+impl Gpu {
+    fn new(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>) -> Result<Self, RenderError> {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(surface),
+            ..Default::default()
+        }))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("Pulsar graphics device"),
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))?;
+
+        let (report_device_loss, device_lost) = mpsc::channel();
+        device.set_device_lost_callback(move |reason, message| {
+            let _ = report_device_loss.send(format!("{reason:?}: {message}"));
+        });
+        let (report_error, errors) = mpsc::channel();
+        device.on_uncaptured_error(Arc::new(move |error| {
+            let _ = report_error.send(error);
+        }));
+
+        Ok(Self {
+            adapter,
+            device,
+            queue,
+            device_lost,
+            errors,
+        })
+    }
+
+    fn check_error(&self) -> Result<(), RenderError> {
+        match self.errors.try_recv() {
+            Ok(error) => Err(error.into()),
+            Err(_) => Ok(()),
+        }
+    }
+}

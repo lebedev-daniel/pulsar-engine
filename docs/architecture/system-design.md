@@ -1,7 +1,7 @@
 # Pulsar Engine system design
 
-This document records the intended architecture. The initial Rust library has
-no engine subsystems or third-party dependencies.
+This document records the current engine structure and the intended
+architecture for later subsystems.
 
 ## Design principles
 
@@ -62,6 +62,33 @@ exposes only the operations and results its consumers need.
 Subsystems exchange data through their interfaces. For example, audio can
 request a sound asset through resource management without knowing its physical
 location. The Game Module decides which in-game event should play that sound.
+
+### Cargo workspace
+
+| Crate | Directory | Responsibility |
+| --- | --- | --- |
+| `engine-host` | `engine/host` | Creates the window, runs the `winit` event loop, and starts and stops the Runtime. |
+| `engine-runtime` | `engine/runtime` | Owns active subsystems and coordinates initialization, resizing, frame execution, and shutdown. |
+| `engine-renderer` | `engine/renderer` | Owns the graphics instance, adapter, device, queue, surface, and surface configuration. Records, submits, and presents frames. |
+
+The workspace shares package metadata, dependency versions, and a lockfile.
+Dependencies flow from `engine-host` to `engine-runtime` to
+`engine-renderer`. The Host depends on `winit`. Rendering uses `wgpu`
+and `raw-window-handle`. It uses `pollster` to wait for adapter and
+device requests during native initialization.
+
+The Host creates and keeps an `Arc<Window>` for platform events and redraws.
+It supplies the Runtime with an owned display handle and a shared
+window-handle provider through the standard window-handle traits. Rendering
+passes an owned reference to safe surface creation and keeps a provider
+available to recreate a lost surface after releasing the old one. The
+Runtime is released before the Host drops its window reference. Standalone
+tools can supply handles from their own windowing code and use the Runtime
+directly.
+
+Workspace crates communicate through native Rust interfaces. The
+C-compatible ABI is reserved for the dynamic Game Module boundary described
+below.
 
 ### Engine API and module compatibility
 
@@ -185,6 +212,12 @@ responsibilities of each technology.
 | serde | Serialization and deserialization |
 
 ### Rendering
+
+The current renderer clears the window surface to a constant color and
+presents the frame on demand. A size change invalidates the surface
+configuration. Zero-sized and occluded windows skip drawing. Rendering
+reconfigures an outdated surface and recreates a lost surface, replacing the
+device when it is lost or its adapter cannot present to the new surface.
 
 The rendering subsystem must use Forward+ Rendering as its primary pipeline.
 The initial implementation may use conventional Forward Rendering as a
