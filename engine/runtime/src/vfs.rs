@@ -91,3 +91,68 @@ fn read_from_directory(directory: &Path, path: &str) -> io::Result<Vec<u8>> {
 
     fs::read(resolved)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    use super::Vfs;
+    use crate::test_support::TestDirectory;
+
+    #[test]
+    fn rejects_invalid_logical_paths() {
+        let vfs = Vfs::new();
+
+        for path in [
+            "",
+            "/asset",
+            "asset/",
+            "maps//asset",
+            "./asset",
+            "maps/../asset",
+            "maps\\asset",
+            "C:asset",
+            "asset\0",
+        ] {
+            assert_eq!(
+                vfs.read(path).unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "logical path {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefers_newest_mount_and_falls_back_when_asset_is_missing() {
+        let base = TestDirectory::new();
+        let overlay = TestDirectory::new();
+        let mut vfs = Vfs::new();
+
+        fs::write(base.path().join("shared.txt"), b"base").unwrap();
+        fs::write(base.path().join("base-only.txt"), b"base only").unwrap();
+        fs::write(overlay.path().join("shared.txt"), b"overlay").unwrap();
+        vfs.mount_directory(base.path()).unwrap();
+        vfs.mount_directory(overlay.path()).unwrap();
+
+        assert_eq!(vfs.read("shared.txt").unwrap(), b"overlay");
+        assert_eq!(vfs.read("base-only.txt").unwrap(), b"base only");
+    }
+
+    #[test]
+    fn stops_lookup_when_newest_mount_has_a_directory_at_the_asset_path() {
+        let base = TestDirectory::new();
+        let overlay = TestDirectory::new();
+        let mut vfs = Vfs::new();
+
+        fs::write(base.path().join("asset.txt"), b"base").unwrap();
+        fs::create_dir(overlay.path().join("asset.txt")).unwrap();
+        vfs.mount_directory(base.path()).unwrap();
+        vfs.mount_directory(overlay.path()).unwrap();
+
+        assert_eq!(
+            vfs.read("asset.txt").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}

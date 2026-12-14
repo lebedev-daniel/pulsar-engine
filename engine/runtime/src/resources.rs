@@ -213,3 +213,96 @@ impl ResourceManager {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::string::FromUtf8Error;
+
+    use super::{Resource, ResourceLoadError, ResourceManager};
+    use crate::test_support::TestDirectory;
+
+    struct TextResource(String);
+
+    impl Resource for TextResource {
+        type Error = FromUtf8Error;
+
+        fn from_bytes(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+            String::from_utf8(bytes).map(Self)
+        }
+    }
+
+    #[test]
+    fn caches_each_resource_type_for_the_same_logical_path() {
+        let directory = TestDirectory::new();
+        let path = "asset.txt";
+        let file = directory.path().join(path);
+        let mut manager = ResourceManager::new();
+        manager.vfs_mut().mount_directory(directory.path()).unwrap();
+
+        fs::write(&file, b"original").unwrap();
+        let raw = manager.load::<Vec<u8>>(path).unwrap();
+
+        fs::write(&file, b"updated").unwrap();
+        let text = manager.load::<TextResource>(path).unwrap();
+
+        assert_eq!(manager.load::<Vec<u8>>(path).unwrap(), raw);
+        assert_eq!(manager.load::<TextResource>(path).unwrap(), text);
+        assert_eq!(manager.get(raw).unwrap().as_slice(), b"original");
+        assert_eq!(manager.get(text).unwrap().0, "updated");
+    }
+
+    #[test]
+    fn unload_invalidates_the_handle_and_reload_reads_updated_bytes() {
+        let directory = TestDirectory::new();
+        let path = "asset.txt";
+        let file = directory.path().join(path);
+        let mut manager = ResourceManager::new();
+        manager.vfs_mut().mount_directory(directory.path()).unwrap();
+
+        fs::write(&file, b"original").unwrap();
+        let original = manager.load::<Vec<u8>>(path).unwrap();
+        assert!(manager.unload(original));
+        assert!(manager.get(original).is_none());
+
+        fs::write(&file, b"updated").unwrap();
+        let updated = manager.load::<Vec<u8>>(path).unwrap();
+        assert_ne!(original, updated);
+        assert!(manager.get(original).is_none());
+        assert_eq!(manager.get(updated).unwrap().as_slice(), b"updated");
+    }
+
+    #[test]
+    fn retries_the_same_path_after_read_and_decode_failures() {
+        let directory = TestDirectory::new();
+        let path = "asset.txt";
+        let file = directory.path().join(path);
+        let mut manager = ResourceManager::new();
+        manager.vfs_mut().mount_directory(directory.path()).unwrap();
+
+        let read_error = manager.load::<TextResource>(path).unwrap_err();
+        assert!(
+            matches!(
+                &read_error,
+                ResourceLoadError::Read { path: failed_path, source }
+                    if failed_path == path && source.kind() == ErrorKind::NotFound
+            ),
+            "{read_error:?}"
+        );
+
+        fs::write(&file, [0xff]).unwrap();
+        let decode_error = manager.load::<TextResource>(path).unwrap_err();
+        assert!(
+            matches!(
+                &decode_error,
+                ResourceLoadError::Decode { path: failed_path, .. } if failed_path == path
+            ),
+            "{decode_error:?}"
+        );
+
+        fs::write(&file, b"valid text").unwrap();
+        let handle = manager.load::<TextResource>(path).unwrap();
+        assert_eq!(manager.get(handle).unwrap().0, "valid text");
+    }
+}
