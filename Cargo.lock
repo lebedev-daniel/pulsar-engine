@@ -392,6 +392,7 @@ name = "engine-runtime"
 version = "0.1.0"
 dependencies = [
  "engine-renderer",
+ "naga",
 ]
 
 [[package]]

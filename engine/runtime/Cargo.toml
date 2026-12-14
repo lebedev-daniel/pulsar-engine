@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 engine-renderer.workspace = true
+naga.workspace = true

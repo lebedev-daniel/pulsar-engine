@@ -1,5 +1,7 @@
 //! Owns loaded resources and resolves typed handles to temporary borrows.
 
+mod shader;
+
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, hash_map::Entry};
 use std::error::Error;
@@ -9,6 +11,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use self::shader::{ShaderDecodeError, ShaderSource};
 use crate::vfs::Vfs;
 
 // Unique across managers so a handle from a dropped manager stays invalid.
