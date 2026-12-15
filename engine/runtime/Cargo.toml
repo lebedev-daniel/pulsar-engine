@@ -5,4 +5,5 @@ edition.workspace = true
 
 [dependencies]
 engine-renderer.workspace = true
+log.workspace = true
 naga.workspace = true

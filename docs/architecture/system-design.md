@@ -82,6 +82,16 @@ Subsystems exchange data through their interfaces. For example, audio can
 request a sound asset through resource management without knowing its physical
 location. The Game Module decides which in-game event should play that sound.
 
+### Engine logging
+
+The Host, Runtime, and Renderer emit diagnostics through the `log` crate.
+The Runtime supplies `engine_runtime::logging::EngineLogger`, which writes
+the level, target, and message to standard error. During startup, the Host
+installs the logger at `Info` before creating the event loop. If the
+application has already registered a logger, the Host uses that logger and its
+existing filter. Standalone tools can call `EngineLogger::init` before using
+the Runtime directly.
+
 ### Cargo workspace
 
 | Package | Directory | Responsibility |

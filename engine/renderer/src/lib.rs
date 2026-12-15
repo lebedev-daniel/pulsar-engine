@@ -82,12 +82,13 @@ impl Renderer {
             let device_lost = self.gpu.device_lost.try_recv().ok();
             let surface_lost = matches!(frame, Ok(Frame::SurfaceLost));
 
-            if let Some(reason) = device_lost.as_deref()
-                && attempt == 1
-            {
-                return Err(
-                    format!("Graphics device lost while retrying the frame: {reason}").into(),
-                );
+            if let Some(reason) = device_lost.as_deref() {
+                if attempt == 1 {
+                    return Err(
+                        format!("Graphics device lost while retrying the frame: {reason}").into(),
+                    );
+                }
+                log::warn!("Graphics device lost ({reason}). Attempting recovery");
             }
             if device_lost.is_none() {
                 match frame? {
@@ -98,6 +99,7 @@ impl Renderer {
             }
 
             if surface_lost {
+                log::warn!("Rendering surface lost. Recreating the surface");
                 self.recreate_surface()?;
             }
             let surface = self
@@ -227,6 +229,14 @@ impl Gpu {
             compatible_surface: Some(surface),
             ..Default::default()
         }))?;
+        if log::log_enabled!(log::Level::Info) {
+            let info = adapter.get_info();
+            log::info!(
+                "Selected graphics adapter {} ({:?})",
+                info.name,
+                info.backend
+            );
+        }
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("Pulsar graphics device"),

@@ -1,5 +1,6 @@
 //! Engine subsystem lifecycle for hosts and standalone tools.
 
+pub mod logging;
 pub mod resources;
 pub mod vfs;
 
@@ -40,6 +41,7 @@ impl EngineRuntime {
                     format!("Could not mount content directory {content_root:?}: {error}"),
                 )
             })?;
+        log::info!("Mounted content directory {}", content_root.display());
 
         let renderer = Renderer::new(window, display, |path| {
             let handle = resources.load::<ShaderSource>(path)?;

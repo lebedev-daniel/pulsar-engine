@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use engine_runtime::EngineRuntime;
+use engine_runtime::logging::EngineLogger;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -25,13 +26,17 @@ pub struct StartupConfig {
 
 /// Runs the application on the calling thread until the event loop exits.
 ///
-/// Call this function on the application's main thread.
+/// Call this function on the application's main thread. The Host installs
+/// the Runtime's logger at `Info` if the process has no registered logger.
 ///
 /// # Errors
 ///
 /// Returns errors from event loop creation or execution, window creation,
 /// Runtime initialization, or rendering.
 pub fn run(config: StartupConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // Keep the logger and filter if the application has already registered one.
+    let _ = EngineLogger::init(log::LevelFilter::Info);
+    log::info!("Starting Engine Host");
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
@@ -41,6 +46,7 @@ pub fn run(config: StartupConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
         error: None,
     };
     event_loop.run_app(&mut host)?;
+    log::info!("Engine Host stopped");
 
     if let Some(error) = host.error {
         return Err(error);

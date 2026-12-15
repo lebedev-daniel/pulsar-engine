@@ -375,6 +375,7 @@ name = "engine-host"
 version = "0.1.0"
 dependencies = [
  "engine-runtime",
+ "log",
  "winit",
 ]
 
@@ -382,6 +383,7 @@ dependencies = [
 name = "engine-renderer"
 version = "0.1.0"
 dependencies = [
+ "log",
  "pollster",
  "raw-window-handle",
  "wgpu",
@@ -392,6 +394,7 @@ name = "engine-runtime"
 version = "0.1.0"
 dependencies = [
  "engine-renderer",
+ "log",
  "naga",
 ]
 
