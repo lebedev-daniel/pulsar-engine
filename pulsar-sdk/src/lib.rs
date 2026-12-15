@@ -1,0 +1,60 @@
+//! Rust SDK for developing a Pulsar Engine Game Module.
+//!
+//! The Game Module's Cargo library target uses `crate-type = ["cdylib"]`.
+//! Declare its ABI entry point once at the crate root.
+//!
+//! ```ignore
+//! pulsar_sdk::export_game_module!();
+//! ```
+//!
+//! The SDK owns the module session and borrows the Host's [`Services`] during
+//! each lifecycle call. This foundation provides diagnostics and receives Host
+//! frame timing. Gameplay registration and World execution are later steps.
+
+mod abi;
+mod services;
+mod session;
+
+pub use services::{DiagnosticLevel, ServiceError, Services};
+
+/// Exports the ABI 1.0 entry point from the Game Module's `cdylib`.
+///
+/// Invoke once at the library crate root. The name `pulsar_game_module_v1` is
+/// reserved for this entry point in the linked Game Module. Keep the symbol
+/// visible in the final library when customizing linker settings.
+#[macro_export]
+macro_rules! export_game_module {
+    () => {
+        /// Engine Host entry point for Game Module ABI major 1.
+        ///
+        /// # Safety
+        /// For a non-null, aligned output pointer with sufficient advertised
+        /// capacity, the caller must provide exclusively writable storage for
+        /// the advertised number of bytes.
+        // SAFETY: The Game Module reserves this symbol for its single entry point.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn pulsar_game_module_v1(
+            min_minor: u32,
+            max_minor: u32,
+            out_descriptor: *mut $crate::__private::GameModuleDescriptor,
+            out_descriptor_size: u32,
+        ) -> $crate::__private::Status {
+            // SAFETY: The Engine Host supplies the descriptor buffer under the
+            // same contract as the SDK discovery adapter.
+            unsafe {
+                $crate::__private::discover_v1(
+                    min_minor,
+                    max_minor,
+                    out_descriptor,
+                    out_descriptor_size,
+                )
+            }
+        }
+    };
+}
+
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::abi::discover_v1;
+    pub use pulsar_api::{GameModuleDescriptor, Status};
+}

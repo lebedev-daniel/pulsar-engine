@@ -1,0 +1,7 @@
+[package]
+name = "pulsar-sdk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pulsar-api = { path = "../pulsar-engine/api" }

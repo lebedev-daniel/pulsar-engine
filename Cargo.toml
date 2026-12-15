@@ -4,6 +4,7 @@ members = [
     "pulsar-engine/host",
     "pulsar-engine/runtime",
     "pulsar-engine/renderer",
+    "pulsar-sdk",
     "examples/triangle",
 ]
 default-members = ["examples/triangle"]

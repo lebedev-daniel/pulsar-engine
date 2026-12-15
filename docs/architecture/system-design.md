@@ -104,6 +104,7 @@ the Runtime directly.
 | `pulsar-host` | `pulsar-engine/host` | Library that creates the window, runs the `winit` event loop, and starts and stops the Runtime. |
 | `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resizing, frame execution, and shutdown. |
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns the graphics instance, adapter, device, queue, surface, and surface configuration. Records, submits, and presents frames. |
+| `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0, including session ownership and scoped diagnostic reporting. |
 | `triangle-example` | `examples/triangle` | Contains the `triangle` Launcher example and the `game` dynamic library placeholder. |
 
 The root workspace shares package metadata, dependency versions, a lockfile,
@@ -142,7 +143,7 @@ C-compatible ABI is reserved for the planned dynamic Game Module boundary.
 
 | Component | Planned package | Planned directory |
 | --- | --- | --- |
-| Engine SDK | `pulsar-sdk` | `pulsar-engine/sdk` |
+| SDK derives | `pulsar-sdk-macros` | `pulsar-sdk/macros/` |
 | Pulsar CLI | `pulsar-cli` | `pulsar-cli` |
 | Map Editor | `pulsar-map-editor` | `pulsar-map-editor` |
 | Material Editor | `pulsar-material-editor` | `pulsar-material-editor` |
@@ -150,18 +151,24 @@ C-compatible ABI is reserved for the planned dynamic Game Module boundary.
 These packages will join the single workspace defined by the root
 `Cargo.toml`. All members share workspace dependency declarations,
 `Cargo.lock`, and the target directory. `examples/`, `content/`, and
-`docs/` stay at the repository root. Add each new directory and package
-when its component is implemented. The CLI and editors are standalone
-applications at the repository root.
+`docs/` stay at the repository root. The SDK is a standalone product at
+the repository root, with its procedural macro package nested under
+`pulsar-sdk/macros/`. Add each new directory and package when its component
+is implemented. The CLI and editors are standalone applications at the
+repository root.
 
 In the planned workspace, the Launcher links `pulsar-host`, which depends on
 `pulsar-api` and `pulsar-runtime`. The Runtime depends on `pulsar-renderer`.
-The Game Module links `pulsar-sdk`, which depends on `pulsar-api`. The API
-crate has no Runtime or third-party subsystem dependencies. The SDK works
-independently of the Runtime implementation. The CLI invokes Cargo as a
+The Game Module links `pulsar-sdk`, which uses the ABI contract from
+`pulsar-api` in `pulsar-engine/api`. The API crate has no Runtime or
+third-party subsystem dependencies. The SDK works independently of the
+Host, Runtime, and Renderer implementations. `pulsar-sdk` re-exports its
+gameplay-facing derives from `pulsar-sdk-macros`. The macro crate generates
+paths into the SDK without depending on it. The CLI invokes Cargo as a
 separate process and interacts with the application through its staged files
-and Launcher. Standalone editors can consume engine libraries through their
-native Rust interfaces.
+and Launcher.
+Standalone editors can consume engine libraries through native Rust
+interfaces and communicate with the Game Module through `pulsar-api`.
 
 ### Engine API and module compatibility
 
@@ -195,7 +202,7 @@ Each side keeps its function table valid for the duration of the module
 session, including shutdown. The module borrows the Host services and context
 during each lifecycle call. The Host may use the opaque instance token from
 successful initialization until shutdown consumes it. The module owns that
-state and can use it to hold its game-specific root object.
+state, including the SDK session, registry, and active gameplay World.
 
 Use explicitly laid-out C records, fixed-width scalars and status codes,
 opaque contexts, and pointer-and-length views across the boundary. Keep Rust
@@ -218,11 +225,20 @@ lifetime of service borrows explicit.
 ### Engine SDK
 
 The Engine SDK in `pulsar-sdk` is the public Rust interface for Game Module
-development. It provides the module-side adapter and keeps unsafe ABI calls
-behind safe, typed interfaces. It binds service access to the lifecycle call
-that provides it, wraps handles in engine-defined Rust types, and translates
-ABI status codes into Rust errors. Gameplay, scene, entity, and registration
-interfaces can build on these contracts once their operations are defined.
+development. Its ABI 1.0 adapter negotiates discovery, owns the private
+module session, receives Host frame timing, and consumes the token at
+shutdown. A Game Module declares `pulsar_sdk::export_game_module!()` once
+in its `cdylib` crate root. The declaration defines the ABI export in that
+library. The SDK lends `Services` only for the active lifecycle call and
+translates synchronous diagnostic results into Rust errors.
+
+The planned gameplay framework adds the module-side registry, World
+construction, entity storage, GameRules, lifecycle dispatch, and typed
+engine resource handles. The Game Module defines the concrete game types.
+The Host and standalone Map Editor validate and call the ABI, and the
+Runtime owns engine subsystem state.
+See [Gameplay World](#gameplay-world) and
+[Map Editor discovery](#map-editor-discovery).
 
 ### Game Module
 
@@ -267,8 +283,8 @@ The Host owns the planned lifecycle of the library and module instance.
 This lifecycle must support future hot reload and dynamic integration with
 standalone tools such as the Map Editor. A future reload negotiates a fresh
 ABI and uses a distinct instance identity. Module replacement, rollback,
-state transfer, and editor registration across the boundary require separate
-designs.
+and state transfer require a separate design. The metadata discovery model
+is described under [Map Editor discovery](#map-editor-discovery).
 
 ## Pulsar CLI and application layout
 
@@ -387,38 +403,233 @@ unload releases the resource and invalidates its handles. Dropping the
 manager releases all of its resources. A new mount or file edit affects
 the next cache miss. To reread a cached asset, unload it and load it again.
 
-## Scene entities
+## Gameplay World
 
-The scene owns its entities. The Game Module defines their concrete types.
-Each entity is a self-contained game object with its own state and behavior.
-Three mechanisms support this object-oriented model in Rust.
+In the planned framework, each Game Module session owns a registry and one
+active World at a time. The World owns live entity records. The private SDK
+state for that World also owns its optional GameRules, tick schedule, and
+pending commands. The Host holds the opaque session token. All game-specific
+Rust values are allocated, borrowed, and destroyed inside the Game Module.
 
-- **Traits** define behavioral contracts. Code that works with different kinds
-  of entities can invoke common behavior through a trait.
-- **Composition** lets an entity reuse state and behavior by owning smaller
-  values and delegating work to them. A door and a chest might each own a
-  lock. Neither needs to inherit from a common lockable base class.
-- **Generational handles** identify individual entities and represent
-  persistent relationships between them. A handle does not keep its target
-  alive.
+Each entity is an ordinary Rust object with its own state and behavior.
+Traits define lifecycle callbacks. Entities compose smaller values and
+delegate behavior to them, such as a door and chest each owning a lock.
+The World stores common data in its own records, including the transform,
+activation state, type registration, and authored identity when present.
+Engine subsystems own their resources. Entities can store typed engine
+service handles as those interfaces become available. Subsystems can
+organize their data for batch processing. The renderer's internal scene
+representation is independent of the gameplay World.
 
-A conventional entity component system (ECS) is outside the primary scene
-model. Subsystems can still organize their own data for efficient batch
-processing. For example, the renderer can group draw data by material without
-dictating how game entities store their state.
+### Identity and storage
 
-### Resolving a relationship
+| Identifier | Scope and purpose |
+| --- | --- |
+| `EntityTypeId` | Persistent identity of a registered entity type. The derive generates this `u64` newtype from the defining Rust path. |
+| `GameRulesTypeId` | Explicit UUID for a registered GameRules type. Its identity survives a Rust rename, crate move, or rebuild. |
+| `MapId` | Persistent identity of a map asset, independent of its VFS path. |
+| `MapEntityId` | Persistent identity of an authored entity within its map. |
+| `EntityId` | Opaque generational handle for one live entity in one World. |
 
-A generational handle identifies a storage slot and the generation of its
-occupant. The scene checks both when resolving a handle. A successful lookup
-provides a temporary borrow. A vacant slot or a generation mismatch means the
-target is gone.
+For a module-scope entity struct, `#[derive(Entity)]` sets `Entity::TYPE_ID`
+at compile time. The derive combines `module_path!()` at the declaration
+site with `::` and the struct's identifier. For example, `Door` in the
+`props` module of the `game` crate uses `game::props::Door`. An SDK
+`const fn` hashes the path's UTF-8 bytes using 64-bit FNV-1a. The
+accumulator starts at `0xcbf29ce484222325`. For each byte, XOR it into the
+accumulator, then multiply by `0x100000001b3` with wrapping `u64` arithmetic.
 
-For example, a switch stores a handle to a door. When the door is removed,
-the scene invalidates that generation. If a chest later occupies the same slot,
-the switch's old handle fails to resolve. The switch can then treat its target
-as missing without retaining a reference to the removed door or activating
-the chest.
+An entity type keeps its persistent identity across rebuilds that preserve
+its defining Rust path. Renaming or relocating the type, including changing
+its defining crate name, changes its `EntityTypeId`. The ID is independent
+of editor display names and re-exports. Authored records that refer to an
+old ID become unresolved if that ID is absent from the registry. Entity type
+migration mechanisms are deferred until needed.
+
+The GameRules derive parses its UUID literal into 16 bytes. Persistent data
+uses the corresponding registered type ID. Rust `TypeId` can check concrete
+types inside the module.
+
+The World stores records in a `slotmap::SlotMap` with one boxed game value
+per entry. Each `EntityId` contains a World identity, a private slot key,
+and a monotonic insertion serial. Lookup validates the World, slot
+generation, and serial before returning a temporary borrow of the requested
+type. The serial prevents a match even after slot generation wraparound.
+Counters fail on exhaustion. An old handle stops resolving at removal, and
+an unloaded World has no resolver. Runtime handles and raw slot keys stay
+inside the module. A future ABI that exposes live entities would need its
+own session identity.
+
+In a callback the SDK temporarily takes the current entity's boxed value
+out of its record. A guard restores it on normal return and unwind.
+The entity has `&mut self`, and the context provides short borrows of the
+World. Typed lookup of the checked-out value returns `None`. Its transform
+and identity remain available through the context. A switch can resolve a
+door handle, update the door, then end the borrow before accessing another
+entity. If the door has been removed, the stale handle resolves to `None`.
+GameRules are stored separately and borrow the World directly.
+
+### Registration and public Rust interfaces
+
+`pulsar_sdk::prelude` exposes the gameplay traits, derives, contexts,
+identifiers, `Transform`, and its `glam` math types. `Entity` and `GameRules`
+are `'static` traits with a `TYPE_ID` constant of their respective ID type.
+`EntityBehavior: Entity` and `GameRulesBehavior: GameRules` provide a default
+successful `init(&mut self, &mut InitContext<'_>) -> Result<(), InitError>`.
+`TickEntity: EntityBehavior` and `TickGameRules: GameRulesBehavior` each
+require `tick(&mut self, &mut TickContext<'_>)`.
+
+| Derive or helper attribute | Contract |
+| --- | --- |
+| `#[derive(Entity)]` with `#[entity(name = "…", tick, crate = path)]` | Generates the ID from the defining Rust path. The name defaults to the Rust type name. `tick` selects a checked `TickEntity` adapter. `crate` can override the SDK path for a renamed dependency. |
+| `#[derive(GameRules)]` with `#[game_rules(id = "…", name = "…", default, tick, crate = path)]` | Requires an explicit UUID and uses the same name and crate conventions as the entity derive. `default` selects the fallback rules for the Game Module. `tick` selects a checked `TickGameRules` adapter. |
+| `#[property]` or `#[property(key = "…", default = literal)]` | Registers an editable entity field. The key defaults to the Rust field name. An explicit key preserves a published key after a field rename. |
+
+The derives support concrete structs. They generate the identity trait
+implementation, one static registration, a factory using the type's
+`Default` implementation, and typed dispatch adapters. The entity derive
+also generates property descriptors and typed field assignments. The
+developer implements behavior separately. A derive sees the struct it is
+attached to, so the `tick` flag selects the adapter and lets the compiler
+check the trait bound. Generated items use scoped names and SDK-qualified
+paths. A hidden SDK re-export and `linkme`'s crate-path override let the
+developer depend on `pulsar-sdk` alone.
+
+The Game Module uses `pulsar_sdk::export_game_module!()` once to export the
+ABI entry point without supplying a type list. The SDK declares separate
+`linkme` slices for entities and GameRules. Each linked derive contributes
+one entry. Slices belong to their linked image. The module validates and
+indexes its entries at initialization, and uses the same validation for
+editor discovery. Invalid attributes, duplicate property keys, and
+unsupported property kinds produce compile-time diagnostics. Each entity
+registration carries its generated ID and its defining Rust path. Registry
+construction rejects repeated entity IDs, including registrations that
+claim the same path, and reports the ID and both paths. Duplicate GameRules
+IDs and multiple default rules also fail validation. The SDK publishes the
+registry only after validation succeeds. The exported catalog orders entries
+by type ID, independent of linker order.
+
+The initial property kinds are `bool`, `i32`, finite `f32`, `String`, and
+`Option<EntityId>` for an optional same-map reference. The descriptor
+records the property key, kind, and required or default status. Optional
+references default to empty. Other properties require an authored value
+or a declared literal default. A map factory constructs a `Default` value
+and assigns each marked field from validated data or its schema default.
+Map references use `MapEntityId` on disk and resolve to `EntityId` during
+loading. Unmarked fields hold private game state. Changing a GameRules type
+ID or making an incompatible property change requires a content migration.
+
+```rust,ignore
+use pulsar_sdk::prelude::*;
+
+pulsar_sdk::export_game_module!();
+
+#[derive(Default, Entity)]
+#[entity(name = "Security Door", tick)]
+struct Door {
+    #[property(default = false)]
+    locked: bool,
+    #[property(default = 1.5)]
+    open_speed: f32,
+    is_open: bool,
+    lift: f32,
+}
+
+impl EntityBehavior for Door {
+    fn init(&mut self, _: &mut InitContext<'_>) -> Result<(), InitError> {
+        if !self.open_speed.is_finite() || self.open_speed <= 0.0 {
+            return Err(InitError::new("Door opening speed must be finite and positive"));
+        }
+        Ok(())
+    }
+}
+
+impl TickEntity for Door {
+    fn tick(&mut self, ctx: &mut TickContext<'_>) {
+        if self.locked || !self.is_open {
+            return;
+        }
+        let Some(id) = ctx.entity_id() else {
+            return;
+        };
+        let next_lift = (self.lift + self.open_speed * ctx.delta().as_secs_f32()).min(2.0);
+        if let Some(transform) = ctx.world_mut().transform_mut(id) {
+            transform.translation.y += next_lift - self.lift;
+            self.lift = next_lift;
+        }
+    }
+}
+```
+
+`World` exposes `map_id`, `resolve_map_entity`, `entities`, `entity_type`,
+`is_active`, `get<T: Entity>`, `get_mut<T: Entity>`, `transform`, and
+`transform_mut`. Lookup by handle is fallible. `Transform` uses
+`translation: Vec3`, `rotation: Quat`, and `scale: Vec3` and provides
+`Transform::IDENTITY`. The SDK constructs `World` and its contexts.
+
+`InitContext` exposes `entity_id`, `map_id`, `resolve_map_entity`,
+`transform_mut` for the current entity, and `services`. `TickContext`
+exposes `entity_id`, `tick_index`, `delta`, `world`, `world_mut`, and
+`services`. `entity_id` returns `None` in GameRules callbacks. The initial
+service operation is `Services::report`, which borrows diagnostic text and
+translates ABI results into `ServiceError`. `InitError::new` takes a
+message and owns it.
+
+The tick context exposes three structural operations.
+
+```rust,ignore
+pub fn create<T: EntityBehavior>(
+    &mut self,
+    entity: T,
+    transform: Transform,
+) -> Result<(), CommandError>;
+pub fn remove(&mut self, id: EntityId) -> Result<(), CommandError>;
+pub fn set_active(&mut self, id: EntityId, active: bool) -> Result<(), CommandError>;
+```
+
+`CommandError` reports `InvalidEntity(EntityId)` or
+`UnregisteredEntityType(EntityTypeId)`. A successful call queues the
+command. A queued creation has its first handle assigned at commit, and
+the new entity can read it in `init`.
+
+### Map, GameRules, and lifecycle
+
+A Map is authored data accessed through the VFS. Each authored record has a
+map-local identity, type ID, transform, and property values. A World owns
+the decoded state and an index from authored IDs to runtime IDs. Gameplay
+mutations and runtime-created entities stay in that World. Unloading the
+map destroys its World, including entities created at runtime. The file
+format and streaming model are separate design work.
+
+The SDK constructs at most one GameRules value per World. It selects the
+map's explicit rules ID when present, then the module's declared default
+when present. A World can run with no rules. An unknown explicit rules ID
+is a load error. Rules use the same scoped access to World state and engine
+services as entities. World-wide policy belongs in rules, and entity
+behavior belongs with the concrete game objects.
+
+| Phase | Contract |
+| --- | --- |
+| Prepare | Validate the map records, reserve all authored identities, construct values, and resolve references in a candidate World. ABI 1.0 can initialize an empty World. Startup map selection and content access need future Engine API operations. |
+| Initialize | Run GameRules `init`, then entity `init` in `MapEntityId` order. Initialization can resolve authored references and change the current entity's transform. Peer gameplay state is available during `tick`. Publish only after all initialization succeeds. An ordinary failure drops the candidate. A failed replacement leaves the active World in place. |
+| Tick | Run tick-enabled GameRules first, then active tick-enabled entities in insertion order. The schedule contains only eligible entities. Reactivation appends the entity. The first adapter can submit one simulation step per ABI `run_frame`, including the first zero delta. Tick timing and index are simulation values. The Host controls scheduling independently of render presentation. Fixed steps and catch-up remain open. |
+| Commit | Apply structural commands in submission order after the step. An entity queued for removal can still resolve and tick during that step. Removal invalidates the handle at commit. A later command for a just-removed entity has no effect. Newly initialized entities can tick in the next step. An ordinary runtime creation failure drops the candidate entity and reports a diagnostic. Other queued commands can continue. |
+| Unload | Stop dispatch, dispose of pending values, invalidate World lookups, drop entities, then drop GameRules. A replacement gets a fresh World identity. Owned Rust state uses `Drop`. Any future service-dependent cleanup needs a contract while services remain available. |
+
+The ABI adapter contains unwinding panics and follows the existing
+operation-specific cleanup guarantees. A frame failure permits shutdown
+only when the original token remains safe to destroy. Shutdown consumes
+that token once. When cleanup cannot be certified, the Host stops dispatch
+and retains the library and state under the ABI rules.
+
+### Gameplay implementation sequence
+
+The SDK foundation implements the ABI 1.0 adapter for negotiation, scoped
+diagnostics, token ownership, and cleanup. The next step adds World storage,
+typed borrows, GameRules, and scheduling. Derives, distributed registration,
+property descriptors, and map-record construction adapters follow. The
+catalog capability, Host loader, startup content operations, and standalone
+Map Editor are separate implementation steps.
 
 ## Subsystem boundaries
 
@@ -434,7 +645,8 @@ responsibilities of each technology.
 | winit | Window management and platform events |
 | Kira | Audio playback and management |
 | egui | User interfaces for development tools |
-| linkme | Distributed registration of game entity types for the map editor |
+| linkme | Distributed registration of entities and GameRules inside the Game Module |
+| slotmap | Generational entity storage inside a gameplay World |
 | glam | Mathematical primitives and operations |
 | serde | Serialization and deserialization |
 
@@ -514,7 +726,7 @@ property editing around one authoring task.
 
 | Application | Authoring workflow |
 | --- | --- |
-| Map editor | Create and edit maps and scenes, place entities, and configure their properties. |
+| Map Editor | Create and edit maps, place entities, and configure their properties. |
 | Material editor | Create, configure, edit, and preview materials. |
 | Model editor (optional) | Inspect, configure, or edit model assets if future workflows justify a dedicated application. |
 
@@ -522,38 +734,43 @@ Tools can share engine libraries, rendering infrastructure, and common UI
 controls. Each must run independently. Keep tool-specific behavior in the
 application that needs it and avoid a monolithic engine editor.
 
-### Game entity registration in the map editor
+### Map Editor discovery
 
-The map editor needs to discover which entity types the game provides. A
-type registration describes what the editor can construct. A generational
-handle identifies one instance after it enters a scene.
+The standalone Map Editor loads an independently compiled, trusted Game
+Module and negotiates the Engine API. Before gameplay initialization, it
+queries a metadata catalog from the module's linked registrations. The
+editor owns its copy of the metadata and edits authored records using
+property descriptors and defaults. Placing an entity creates a map record
+with a `MapEntityId`. Gameplay loading invokes the registered constructor
+and gives the resulting instance an `EntityId`. Metadata discovery and
+record editing require no gameplay session, game source, or editor rebuild.
 
-The standalone Map Editor must support dynamic Game Module integration. The
-discovery and construction interface remains a design decision.
+When a map is opened against a different Game Module build, the editor
+resolves authored entities by `EntityTypeId` and GameRules by
+`GameRulesTypeId`. It marks unknown types and fields as unresolved and
+preserves their data when saving. Gameplay loading diagnoses incompatible
+records before publishing a World. The editor writes authored values when
+it places a record so a later change to a type's default leaves existing
+placements intact.
 
-1. The engine defines a registration contract for entity metadata and a
-   constructor compatible with the entity trait.
-2. Each game-defined entity type contributes a registration alongside its
-   implementation using a `linkme` distributed slice.
-3. The editor discovers the registrations and uses their metadata to list
-   placeable entity types. The editor needs no hand-maintained list of types.
-4. When the author places an entity, the editor requests construction with
-   the chosen configuration. The scene takes ownership of the entity and
-   assigns a generational handle.
+A future compatible ABI minor revision will need an optional module-table
+entry for this catalog. The proposed `describe_gameplay` operation accepts
+a caller-owned byte buffer, a fixed-width capacity, and an output size.
+It supports querying the required size and filling a bounded buffer with a
+versioned UTF-8 JSON catalog. The catalog describes entity type IDs, display
+names, properties, and selectable GameRules IDs and defaults. Its encoding
+is independent of the map format. The operation has explicit size and
+failure postconditions and requires no gameplay token or Host services.
+ABI 1.0 declares no catalog capability and retains its current contracts.
 
-Treat each `linkme` slice as local to the binary that links the registrations.
-Loading the Game Module does not guarantee that its entries appear in the
-editor's slice. Two integration options remain open for the standalone editor.
-
-| Option | Discovery and construction | Trade-off |
-| --- | --- | --- |
-| Link game registrations into the editor | The editor enumerates its own slice and invokes the linked constructors. | Direct access is simple, but changing the linked types requires rebuilding the editor and keeping it in sync with the game. |
-| Load the Game Module in the editor | The module enumerates its slice and exposes metadata and construction operations through an explicit, compatible interface. | The editor can use a separate game build, but must validate compatibility and respect module lifetimes. |
-
-In the dynamic option, the editor must stop using module-owned metadata,
-constructors, and instances before unloading the module. The entity trait
-defines behavior within Rust code. How the editor requests that behavior
-across the module boundary remains an open question.
+The editor validates the version, table prefix, capability, slot bounds,
+alignment, and function pointer before querying. Callers complete all
+in-flight calls and discard the module table and pointers before unloading.
+The copied catalog is editor-owned data and needs no module code to release
+it. A future module reload negotiates a fresh session and obtains a fresh
+catalog. State transfer would resolve persistent IDs against the new World.
+Behavior-driven previews, if needed, require a separate lifetime and
+execution contract.
 
 ## Decisions requiring human approval
 
@@ -565,9 +782,9 @@ before implementation.
   their operations are proposed.
 - **CLI workflow** — Review the staging path and retention policy. Define
   target selection for split-package layouts when that workflow is needed.
-- **Map editor integration** — Choose how the standalone editor discovers
-  registrations and requests construction. Check that the design preserves
-  scene ownership and permits safe module teardown.
+- **Map Editor ABI** — Define the optional catalog entry's wire schema,
+  size and error contracts, and unload behavior. Review startup map
+  selection and VFS-backed content services as separate Engine API changes.
 - **Asset storage** — Choose the package format, compression strategy,
   indexing mechanism, and how package mounts interact with loose asset mounts,
   including precedence across backends.

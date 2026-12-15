@@ -7,8 +7,10 @@ the game evolves.
 
 The [engine libraries](pulsar-engine/) in the Cargo workspace are
 `pulsar-api`, `pulsar-host`, `pulsar-runtime`, and `pulsar-renderer`. The
-workspace also includes a triangle example. A consuming executable supplies
-its application root and window settings to the Engine Host.
+workspace also includes the standalone [Pulsar SDK](pulsar-sdk/) and a
+triangle example. The SDK provides the Game Module side of ABI 1.0 and
+scoped diagnostic reporting. A consuming executable supplies its
+application root and window settings to the Engine Host.
 For the example, the Host opens a window and the renderer draws a colored
 triangle over a constant background through `wgpu`.
 
