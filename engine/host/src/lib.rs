@@ -1,7 +1,7 @@
-use std::env;
+//! Native application execution and window lifecycle for the Engine Runtime.
+
 use std::error::Error;
-use std::io;
-use std::path::{self, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use engine_runtime::EngineRuntime;
@@ -13,13 +13,30 @@ use winit::window::{Window, WindowId};
 
 type HostError = Box<dyn Error + Send + Sync>;
 
-fn main() -> Result<(), HostError> {
-    let application_root = resolve_application_root()?;
+/// Application settings supplied by the consuming executable.
+pub struct StartupConfig {
+    /// Resolved application root. The Runtime mounts its `content` directory.
+    pub application_root: PathBuf,
+    /// Title of the application window.
+    pub window_title: String,
+    /// Initial window width and height in logical pixels.
+    pub window_size: (u32, u32),
+}
+
+/// Runs the application on the calling thread until the event loop exits.
+///
+/// Call this function on the application's main thread.
+///
+/// # Errors
+///
+/// Returns errors from event loop creation or execution, window creation,
+/// Runtime initialization, or rendering.
+pub fn run(config: StartupConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let mut host = EngineHost {
-        application_root,
+        config,
         application: None,
         error: None,
     };
@@ -32,40 +49,8 @@ fn main() -> Result<(), HostError> {
     Ok(())
 }
 
-fn resolve_application_root() -> io::Result<PathBuf> {
-    let Some(value) = env::var_os("PULSAR_APP_ROOT") else {
-        return env::current_exe()?
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| io::Error::other("Could not determine the executable directory"));
-    };
-
-    if value.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "PULSAR_APP_ROOT must not be empty",
-        ));
-    }
-
-    let application_root = path::absolute(&value)?;
-    let metadata = application_root.metadata().map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("Could not access PULSAR_APP_ROOT at {application_root:?}: {error}"),
-        )
-    })?;
-    if !metadata.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            format!("PULSAR_APP_ROOT at {application_root:?} must be a directory"),
-        ));
-    }
-
-    Ok(application_root)
-}
-
 struct EngineHost {
-    application_root: PathBuf,
+    config: StartupConfig,
     application: Option<RunningApplication>,
     error: Option<HostError>,
 }
@@ -77,17 +62,18 @@ struct RunningApplication {
 }
 
 impl RunningApplication {
-    fn start(event_loop: &ActiveEventLoop, application_root: &Path) -> Result<Self, HostError> {
+    fn start(event_loop: &ActiveEventLoop, config: &StartupConfig) -> Result<Self, HostError> {
+        let (width, height) = config.window_size;
         let attributes = Window::default_attributes()
-            .with_title("Pulsar Engine")
-            .with_inner_size(LogicalSize::new(1280, 720))
+            .with_title(config.window_title.as_str())
+            .with_inner_size(LogicalSize::new(width, height))
             .with_resizable(true);
 
         let window = Arc::new(event_loop.create_window(attributes)?);
         let mut runtime = EngineRuntime::new(
             Arc::clone(&window),
             event_loop.owned_display_handle(),
-            application_root,
+            &config.application_root,
         )?;
         let size = window.inner_size();
         runtime.resize(size.width, size.height);
@@ -107,7 +93,7 @@ impl ApplicationHandler for EngineHost {
             return;
         }
 
-        match RunningApplication::start(event_loop, &self.application_root) {
+        match RunningApplication::start(event_loop, &self.config) {
             Ok(application) => self.application = Some(application),
             Err(error) => {
                 self.error = Some(error);

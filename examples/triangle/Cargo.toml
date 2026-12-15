@@ -1,0 +1,17 @@
+[package]
+name = "triangle-example"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "game"
+crate-type = ["cdylib"]
+path = "src/game.rs"
+
+[[example]]
+name = "triangle"
+path = "src/launcher.rs"
+
+[dev-dependencies]
+engine-host = { path = "../../engine/host" }

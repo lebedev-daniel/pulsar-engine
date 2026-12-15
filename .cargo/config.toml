@@ -1,2 +1,0 @@
-[env]
-PULSAR_APP_ROOT = { value = ".", relative = true }

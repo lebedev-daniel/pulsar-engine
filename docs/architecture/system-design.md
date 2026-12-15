@@ -11,17 +11,34 @@ clear responsibility, and keep implementation details local to that subsystem.
 The [Rust coding standards](../code-standards/rust.md) describe how these
 principles apply to resource lifetimes and access.
 
+The game lives in a separate repository that consumes the engine as a
+dependency.
+
 ## Host, Runtime, and Game Module
 
-The Engine Host runs the application. The Engine Runtime provides services
-through the Engine API. The Game Module implements the rules of Pulsar and
-uses those services to work with game content.
+### Current application lifecycle
+
+The consuming executable acts as the Launcher. It configures startup and
+calls the Engine Host through its native Rust API. The Host runs the
+application and coordinates the Engine Runtime.
 
 ```text
-Engine Host / Launcher
-  ├── starts and stops ──► Engine Runtime
-  └── loads and manages ─► Game Module (game.dll / libgame.so)
+Launcher ──► Engine Host ──► Engine Runtime
+```
 
+### Planned Game Module architecture
+
+```text
+Launcher
+  └── calls ─► Engine Host
+               ├── starts and stops ──► Engine Runtime
+               └── loads and manages ─► Game Module (game.dll / libgame.so)
+```
+
+The Game Module implements the rules of Pulsar. The service diagram traces
+its requests through the Engine API to Runtime services and game content.
+
+```text
 Game Module ──► Engine API ──► Engine Runtime
                                  ├── Rendering
                                  ├── Physics
@@ -33,16 +50,18 @@ Game Module ──► Engine API ──► Engine Runtime
                                              └── Asset packages
 ```
 
-The first diagram shows lifecycle responsibilities. The second traces
-service requests, including the path to game content.
+### Engine Host
 
-### Engine Host / Launcher
-
-The Host is the primary executable and application entry point. It reads
-startup configuration and command-line arguments, initializes the Runtime,
-loads the Game Module, and coordinates game initialization. It owns the main
-loop and coordinates shutdown of the game, module, and Runtime. The Host
-controls when the game runs. The Game Module decides what happens in the game.
+The Host is a native Rust library. The consuming executable handles startup
+inputs such as command-line arguments, resolves the application root, and
+chooses the window title and initial logical size. It passes these values in
+`StartupConfig` to `engine_host::run` on the main thread. The Host owns the
+window, event loop, and application lifecycle. It passes the application root
+to the Runtime, coordinates Runtime initialization, and drives resize, redraw,
+and shutdown. The Runtime resolves and mounts `content/` beneath the supplied
+root. The root comes from the caller, so this startup path works with any
+repository or deployment layout that provides the required content at that
+location.
 
 ### Engine Runtime
 
@@ -65,17 +84,32 @@ location. The Game Module decides which in-game event should play that sound.
 
 ### Cargo workspace
 
-| Crate | Directory | Responsibility |
+| Package | Directory | Responsibility |
 | --- | --- | --- |
-| `engine-host` | `engine/host` | Creates the window, runs the `winit` event loop, and starts and stops the Runtime. |
+| `engine-host` | `engine/host` | Library that creates the window, runs the `winit` event loop, and starts and stops the Runtime. |
 | `engine-runtime` | `engine/runtime` | Owns active subsystems and coordinates initialization, resizing, frame execution, and shutdown. |
 | `engine-renderer` | `engine/renderer` | Owns the graphics instance, adapter, device, queue, surface, and surface configuration. Records, submits, and presents frames. |
+| `triangle-example` | `examples/triangle` | Contains the `triangle` Launcher example and the `game` dynamic library placeholder. |
 
-The workspace shares package metadata, dependency versions, and a lockfile.
-Dependencies flow from `engine-host` to `engine-runtime` to
-`engine-renderer`. The Host depends on `winit`. Rendering uses `wgpu`
-and `raw-window-handle`. It uses `pollster` to wait for adapter and
-device requests during native initialization.
+The root workspace shares package metadata, dependency versions, a lockfile,
+and the `target/` directory. Engine library dependencies flow from
+`engine-host` through `engine-runtime` to `engine-renderer`. The Host depends
+on `winit`. Rendering uses `wgpu` and `raw-window-handle`. It uses `pollster`
+to wait for adapter and device requests during native initialization.
+
+The `triangle-example` package is the default workspace member. From the
+repository root, `cargo run --example triangle` launches the demonstration.
+The Launcher uses `engine-host` as a development dependency through its native
+Rust API. It resolves the repository root from its Cargo manifest directory
+and passes that path as the application root for the shared `content/`
+directory. The current executable runs the Renderer's internal triangle path
+through the Host and Runtime.
+
+The dependency-free Game Module placeholder builds as a separate `game`
+`cdylib` target. Build it with `cargo build -p triangle-example --lib`.
+Cargo writes the development artifacts under `target/`. The deployed filenames
+used by the planned Host are specified under [Game Module](#game-module).
+External game projects choose their own Cargo package layout.
 
 The Host creates and keeps an `Arc<Window>` for platform events and redraws.
 It supplies the Runtime with an owned display handle and a shared
@@ -87,13 +121,15 @@ tools can supply handles from their own windowing code and use the Runtime
 directly.
 
 Workspace crates communicate through native Rust interfaces. The
-C-compatible ABI is reserved for the dynamic Game Module boundary described
-below.
+C-compatible ABI is reserved for the planned dynamic Game Module boundary.
 
 ### Engine API and module compatibility
 
-The Engine API is the Game Module's only route to Runtime services. Keep
-Runtime internals and third-party types behind that boundary. Prefer
+The Launcher uses the native Rust Host API to configure and run the
+application. The planned Engine API is the Game Module's only route to
+Runtime services.
+
+Keep Runtime internals and third-party types behind that boundary. Prefer
 lightweight handles for engine-owned objects. Each operation must specify
 who owns its inputs and results, how long borrowed data and handles remain
 valid, and who releases resources. Avoid shared ownership and interior
@@ -128,17 +164,23 @@ including on a future reload.
 
 ### Game Module
 
-The Host dynamically loads `game.dll` on Windows or `libgame.so` on Linux.
+In the planned architecture, the Engine Host dynamically loads `game.dll` on
+Windows or `libgame.so` on Linux. The Host manages the module's lifetime and
+coordinates initialization and shutdown of the game, module, and Runtime.
+The Host controls when the game runs. The Game Module decides what happens
+in the game.
+
 The module defines game entities and their behavior, character logic,
 gameplay mechanics and rules, world simulation, quests, dialogue, narrative
 systems, interactions, and events. It accesses engine functionality through
 the Engine API and requests game content by logical name.
 
-Keep module lifetimes explicit so future reloading remains possible. Before
-unloading a module, callers must finish calls into it and release objects
-that require its code for cleanup. Callbacks and references into the module
-must cease to be usable when it unloads. Hot reload and state transfer are
-outside the current scope.
+The dynamic Game Module architecture must support future hot reload of
+gameplay code and dynamic integration with standalone tools such as the Map
+Editor. Keep module lifetimes explicit. Before unloading a module, callers
+must finish calls into it and release objects that require its code for
+cleanup. Callbacks and references into the module must cease to be usable when
+it unloads. The hot reload mechanism and state transfer remain future work.
 
 ## Game content and the Virtual File System
 
@@ -242,13 +284,13 @@ responsibilities of each technology.
 
 ### Rendering
 
-The current renderer clears the window surface to a constant color, draws a
-colored triangle from a vertex buffer in a single forward pass, and presents
-the frame on demand. The Runtime mounts `content/` under the application root
-and loads `shaders/triangle.wgsl` as a `ShaderSource` through the resource
-manager when the Renderer requests it. The Renderer owns the GPU resources and
-retains the validated WGSL text for device recovery. It reuses the graphics
-pipeline while the device and surface format stay the same.
+The current Renderer clears the window surface to a constant color, draws a
+colored triangle from indexed geometry in the Paged Mega Buffer in a single
+forward pass, and presents the frame on demand. The Runtime mounts `content/`
+under the application root and loads `shaders/triangle.wgsl` as a `ShaderSource`
+through the resource manager when the Renderer requests it. The Renderer owns
+the GPU resources and retains the validated WGSL text for device recovery. It
+reuses the graphics pipeline while the device and surface format stay the same.
 
 A size change invalidates the surface configuration. Zero-sized and occluded
 windows skip drawing. Rendering reconfigures an outdated surface and recreates
@@ -329,6 +371,9 @@ application that needs it and avoid a monolithic engine editor.
 The map editor needs to discover which entity types the game provides. A
 type registration describes what the editor can construct. A generational
 handle identifies one instance after it enters a scene.
+
+The standalone Map Editor must support dynamic Game Module integration. The
+discovery and construction interface remains a design decision.
 
 1. The engine defines a registration contract for entity metadata and a
    constructor compatible with the entity trait.

@@ -1,6 +1,11 @@
 [workspace]
-members = ["engine/host", "engine/runtime", "engine/renderer"]
-default-members = ["engine/host"]
+members = [
+    "engine/host",
+    "engine/runtime",
+    "engine/renderer",
+    "examples/triangle",
+]
+default-members = ["examples/triangle"]
 resolver = "3"
 
 [workspace.package]

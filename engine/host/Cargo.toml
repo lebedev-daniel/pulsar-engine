@@ -3,10 +3,6 @@ name = "engine-host"
 version.workspace = true
 edition.workspace = true
 
-[[bin]]
-name = "pulsar-engine"
-path = "src/main.rs"
-
 [dependencies]
 engine-runtime.workspace = true
 winit.workspace = true
