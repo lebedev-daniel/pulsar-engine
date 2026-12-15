@@ -5,6 +5,7 @@ members = [
     "pulsar-engine/runtime",
     "pulsar-engine/renderer",
     "pulsar-sdk",
+    "pulsar-sdk/macros",
     "examples/triangle",
 ]
 default-members = ["examples/triangle"]
@@ -17,9 +18,15 @@ edition = "2024"
 [workspace.dependencies]
 pulsar-runtime = { path = "pulsar-engine/runtime" }
 pulsar-renderer = { path = "pulsar-engine/renderer" }
+glam = { version = "0.33.12", default-features = false, features = ["std"] }
+linkme = "0.3.38"
 log = { version = "0.4.35", features = ["std"] }
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 pollster = "1.0.3"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
 raw-window-handle = { version = "0.6.2", features = ["alloc"] }
+slotmap = "1.1.1"
+syn = "3.0.10"
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "metal", "gles", "vulkan", "wgsl"] }
 winit = "0.30.13"

@@ -90,6 +90,14 @@ impl<'call> Services<'call> {
         }
     }
 
+    pub(crate) fn reborrow(&mut self) -> Services<'_> {
+        Services {
+            context: self.context,
+            report_diagnostic: self.report_diagnostic,
+            _borrow: PhantomData,
+        }
+    }
+
     /// Reports a diagnostic under `target`, such as the caller's `module_path!()`.
     ///
     /// The UTF-8 target and message are borrowed for the synchronous callback.

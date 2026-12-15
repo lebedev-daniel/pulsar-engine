@@ -8,14 +8,30 @@
 //! ```
 //!
 //! The SDK owns the module session and borrows the Host's [`Services`] during
-//! each lifecycle call. This foundation provides diagnostics and receives Host
-//! frame timing. Gameplay registration and World execution are later steps.
+//! each lifecycle call. Derive [`Entity`](derive@Entity) for module-scope
+//! structs to register their type. Implement [`EntityBehavior`] to provide
+//! initialization.
 
 mod abi;
+mod gameplay;
 mod services;
 mod session;
 
+pub use gameplay::{
+    CommandError, Entity, EntityBehavior, EntityId, EntityTypeId, InitContext, InitError,
+    MapEntityId, MapId, Quat, TickContext, TickEntity, Transform, Vec3, World,
+};
+pub use pulsar_sdk_macros::Entity;
 pub use services::{DiagnosticLevel, ServiceError, Services};
+
+/// Types and derives used by Game Module gameplay code.
+pub mod prelude {
+    pub use crate::{
+        CommandError, DiagnosticLevel, Entity, EntityBehavior, EntityId, EntityTypeId, InitContext,
+        InitError, MapEntityId, MapId, Quat, ServiceError, Services, TickContext, TickEntity,
+        Transform, Vec3, World,
+    };
+}
 
 /// Exports the ABI 1.0 entry point from the Game Module's `cdylib`.
 ///
@@ -56,5 +72,13 @@ macro_rules! export_game_module {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::abi::discover_v1;
+    pub use crate::gameplay::entity_type_id;
+    pub use crate::gameplay::properties::{
+        PropertyDefault, PropertyDescriptor, PropertyError, PropertyValues, finish_properties,
+    };
+    pub use crate::gameplay::registry::{
+        ENTITY_REGISTRATIONS, EntityRegistration, init_entity, tick_entity,
+    };
+    pub use linkme;
     pub use pulsar_api::{GameModuleDescriptor, Status};
 }

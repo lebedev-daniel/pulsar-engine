@@ -91,12 +91,16 @@ unsafe extern "C" fn initialize(
 
         // SAFETY: The Host lends the table and context for this call. The
         // scoped service validation precedes creation of any instance state.
-        let session =
-            unsafe { with_services(services, context, |_| Box::new(ModuleSession::new())) };
-        session.map_err(|error| match error {
+        let session = unsafe {
+            with_services(services, context, |mut services| {
+                ModuleSession::new(&mut services)
+            })
+        };
+        let session = session.map_err(|error| match error {
             ServiceArgumentsError::Invalid => INVALID_ARGUMENT,
             ServiceArgumentsError::Incompatible => INCOMPATIBLE_ABI,
-        })
+        })?;
+        session.map(Box::new).map_err(|()| FAILED)
     });
 
     match candidate {
@@ -119,27 +123,35 @@ unsafe extern "C" fn run_frame(
     state: *mut c_void,
     frame: FrameInfo,
 ) -> Status {
-    // Frame execution only updates the last timing sample. The allocation
-    // stays owned by the module and remains safe to destroy on unwind.
-    contain_unwind(PANICKED, || {
-        let session = state.cast::<ModuleSession>();
-        if session.is_null() || !session.is_aligned() {
-            return Err(CLEANUP_INCOMPLETE);
-        }
+    let session = state.cast::<ModuleSession>();
+    if session.is_null() || !session.is_aligned() {
+        return CLEANUP_INCOMPLETE;
+    }
 
-        // SAFETY: The Host returns the original live token and serializes
-        // module calls. This borrow lasts only for this frame.
-        let session = unsafe { &mut *session };
-        // SAFETY: The Host lends both service arguments for this call. The
-        // scoped service borrow ends before returning to the Host.
-        let dispatch =
-            unsafe { with_services(services, context, |_| session.run_frame(frame.into())) };
-        dispatch
-            .map_err(|_| INVALID_ARGUMENT)?
-            .map_err(|_| INVALID_ARGUMENT)
-    })
-    .err()
-    .unwrap_or(OK)
+    // SAFETY: The Host returns the original live token and serializes module
+    // calls. This borrow lasts only for this frame.
+    let session = unsafe { &mut *session };
+    // The World restores checked-out values on unwind. The session keeps
+    // ownership of live and queued values even when a frame ends early.
+    let result = contain_unwind(
+        PANICKED,
+        AssertUnwindSafe(|| {
+            // SAFETY: The Host lends both service arguments for this call. The
+            // scoped service borrow ends before returning to the Host.
+            let dispatch = unsafe {
+                with_services(services, context, |mut services| {
+                    session.run_frame(frame.into(), &mut services)
+                })
+            };
+            dispatch
+                .map_err(|_| INVALID_ARGUMENT)?
+                .map_err(|_| INVALID_ARGUMENT)
+        }),
+    );
+    if session.cleanup_uncertain() {
+        return CLEANUP_INCOMPLETE;
+    }
+    result.err().unwrap_or(OK)
 }
 
 /// # Safety

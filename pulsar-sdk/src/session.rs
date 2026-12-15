@@ -2,6 +2,9 @@ use std::time::Duration;
 
 use pulsar_api::FrameInfo;
 
+use crate::gameplay::registry::Registry;
+use crate::{DiagnosticLevel, Services, World};
+
 pub(crate) struct FrameTiming {
     frame_index: u64,
     elapsed: Duration,
@@ -21,15 +24,35 @@ impl From<FrameInfo> for FrameTiming {
 pub(crate) struct InvalidFrameTiming;
 
 pub(crate) struct ModuleSession {
+    world: World,
+    registry: Registry,
     last_frame: Option<FrameTiming>,
 }
 
 impl ModuleSession {
-    pub(crate) fn new() -> Self {
-        Self { last_frame: None }
+    pub(crate) fn new(services: &mut Services<'_>) -> Result<Self, ()> {
+        let registry = Registry::from_linked_entities().map_err(|error| {
+            let _ = services.report(DiagnosticLevel::Error, module_path!(), &error.to_string());
+        })?;
+        let world = World::new().ok_or_else(|| {
+            let _ = services.report(
+                DiagnosticLevel::Error,
+                module_path!(),
+                "World identities exhausted",
+            );
+        })?;
+        Ok(Self {
+            world,
+            registry,
+            last_frame: None,
+        })
     }
 
-    pub(crate) fn run_frame(&mut self, frame: FrameTiming) -> Result<(), InvalidFrameTiming> {
+    pub(crate) fn run_frame(
+        &mut self,
+        frame: FrameTiming,
+        services: &mut Services<'_>,
+    ) -> Result<(), InvalidFrameTiming> {
         let valid = match &self.last_frame {
             None => frame.frame_index == 0 && frame.delta.is_zero(),
             Some(previous) => {
@@ -41,7 +64,13 @@ impl ModuleSession {
             return Err(InvalidFrameTiming);
         }
 
+        self.world
+            .step(&self.registry, frame.frame_index, frame.delta, services);
         self.last_frame = Some(frame);
         Ok(())
+    }
+
+    pub(crate) fn cleanup_uncertain(&self) -> bool {
+        self.world.cleanup_uncertain()
     }
 }

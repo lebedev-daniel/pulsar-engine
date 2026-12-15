@@ -4,4 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+glam.workspace = true
+linkme.workspace = true
 pulsar-api = { path = "../pulsar-engine/api" }
+pulsar-sdk-macros = { path = "macros" }
+slotmap.workspace = true
