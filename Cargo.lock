@@ -1355,7 +1355,9 @@ version = "0.1.0"
 name = "pulsar-host"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "log",
+ "pulsar-api",
  "pulsar-runtime",
  "winit",
 ]
@@ -1856,6 +1858,7 @@ name = "triangle-example"
 version = "0.1.0"
 dependencies = [
  "pulsar-host",
+ "pulsar-sdk",
 ]
 
 [[package]]

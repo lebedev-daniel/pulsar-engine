@@ -13,5 +13,8 @@ path = "src/game.rs"
 name = "triangle"
 path = "src/launcher.rs"
 
+[dependencies]
+pulsar-sdk = { path = "../../pulsar-sdk" }
+
 [dev-dependencies]
 pulsar-host = { path = "../../pulsar-engine/host" }

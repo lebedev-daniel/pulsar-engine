@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+pulsar-api = { path = "../api" }
 pulsar-runtime.workspace = true
+libloading.workspace = true
 log.workspace = true
 winit.workspace = true

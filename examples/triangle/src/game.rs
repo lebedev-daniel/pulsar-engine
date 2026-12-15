@@ -1,1 +1,3 @@
-//! Structural Game Module placeholder for the triangle example.
+//! Minimal Game Module for the triangle example.
+
+pulsar_sdk::export_game_module!();

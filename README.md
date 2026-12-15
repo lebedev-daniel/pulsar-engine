@@ -8,34 +8,36 @@ the game evolves.
 The [engine libraries](pulsar-engine/) in the Cargo workspace are
 `pulsar-api`, `pulsar-host`, `pulsar-runtime`, and `pulsar-renderer`. The
 workspace also includes the standalone [Pulsar SDK](pulsar-sdk/) and a
-triangle example. The SDK provides the Game Module side of ABI 1.0 and
-scoped diagnostic reporting. A consuming executable supplies its
-application root and window settings to the Engine Host.
-For the example, the Host opens a window and the renderer draws a colored
-triangle over a constant background through `wgpu`.
+triangle example. The SDK provides the Game Module side of ABI 1.0 and 1.1.
+A consuming executable supplies its application root and window settings to
+the Engine Host. The Host loads the deployed Game Module and calls it before
+rendering each frame. The example uses a minimal SDK module while the
+Renderer draws a colored triangle through `wgpu`.
 
 ## Getting started
 
-Use a current stable Rust toolchain. From the repository root, run the
-Triangle Launcher with Cargo.
+Use a current stable Rust toolchain on Linux or Windows. The Triangle
+Launcher uses the checkout as its application root and mounts the shared
+`content/` directory. From the repository root, build and stage the Game
+Module before running the Launcher.
 
-```bash
-cargo run --example triangle
-```
-
-The `triangle-example` package in `examples/triangle` is the default member
-of the root workspace. Its Launcher uses the checkout's shared `content/`
-directory. The same package contains the separate `game` dynamic library
-target, which is a placeholder for the future Game Module. Build it explicitly
-with Cargo.
+On Linux, Cargo builds `libgame.so` and the Host expects `bin/game.so`.
 
 ```bash
 cargo build -p triangle-example --lib
+mkdir -p bin
+cp target/debug/libgame.so bin/game.so
+cargo run --example triangle
 ```
 
-On Linux, the default development builds produce the Launcher at
-`target/debug/examples/triangle` and the library at `target/debug/libgame.so`.
-The current Triangle Launcher renders through the Host and Runtime directly.
+On Windows, run these commands in PowerShell.
+
+```powershell
+cargo build -p triangle-example --lib
+New-Item -ItemType Directory -Force bin | Out-Null
+Copy-Item target/debug/game.dll bin/game.dll
+cargo run --example triangle
+```
 
 Run `cargo check --workspace --examples --lib` to check the engine libraries
 and both Triangle targets.
@@ -48,7 +50,7 @@ will stage the development application, and `cargo pulsar build --release`
 will stage a release build.
 
 The staged application will have a `launcher` (`launcher.exe` on Windows)
-and a `content/` directory. The Host will load the deployed Game Module from
+and a `content/` directory. The Host loads the deployed Game Module from
 `bin/game.so` on Linux or `bin/game.dll` on Windows. On Linux, staging gives
 the Cargo artifact `libgame.so` its deployed name `game.so`. Native Launchers
 can prepare the same layout independently and pass the application root to

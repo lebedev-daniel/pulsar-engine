@@ -20,19 +20,11 @@ dependency.
 
 The consuming executable acts as the Launcher. It configures startup and
 calls the Engine Host through its native Rust API. The Host runs the
-application and coordinates the Engine Runtime.
+application, coordinates the Engine Runtime, and loads the Game Module.
 
 ```text
 Launcher ──► Engine Host ──► Engine Runtime
-```
-
-### Planned Game Module architecture
-
-```text
-Launcher
-  └── calls ─► Engine Host
-               ├── starts and stops ──► Engine Runtime
-               └── loads and manages ─► Game Module (bin/game.dll or bin/game.so)
+                         └─► Game Module (bin/game.dll or bin/game.so)
 ```
 
 Games use a dynamically loaded Game Module to implement their rules. Game
@@ -58,14 +50,12 @@ Game Module ──► Engine SDK ──► Engine API ──► Host adapter
 The Host is a native Rust library. The consuming executable handles startup
 inputs such as command-line arguments, resolves the application root, and
 chooses the window title and initial logical size. It passes these values in
-`StartupConfig` to `pulsar_host::run` on the main thread in the current
-implementation. The Host owns the window, event loop, and application
-lifecycle. It passes the application root to the Runtime, coordinates Runtime
-initialization, and drives resize, redraw, and shutdown. The Runtime resolves
-and mounts `content/` beneath the supplied root. The caller will continue to
-set the application root explicitly for games that use the dynamic Game
-Module. The Host and Runtime work from that root independently of Cargo or
-the CLI.
+`StartupConfig` to `pulsar_host::run` on the main thread. The Host owns the
+window, event loop, and application lifecycle. It passes the application root
+to the Runtime, coordinates Runtime initialization, and drives resize, redraw,
+and shutdown. The Runtime resolves and mounts `content/` beneath the supplied
+root. The Host loads the Game Module from `bin/` beneath the same root. The
+Host and Runtime work from that root independently of Cargo or the CLI.
 
 ### Engine Runtime
 
@@ -101,31 +91,26 @@ the Runtime directly.
 | Package | Directory | Responsibility |
 | --- | --- | --- |
 | `pulsar-api` | `pulsar-engine/api` | Defines the versioned C ABI between the Engine Host and a Game Module. |
-| `pulsar-host` | `pulsar-engine/host` | Library that creates the window, runs the `winit` event loop, and starts and stops the Runtime. |
+| `pulsar-host` | `pulsar-engine/host` | Library that owns the window and event loop and manages the Runtime and Game Module lifecycle. |
 | `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resizing, frame execution, and shutdown. |
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns the graphics instance, adapter, device, queue, surface, and surface configuration. Records, submits, and presents frames. |
-| `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0, including session ownership and scoped diagnostic reporting. |
-| `triangle-example` | `examples/triangle` | Contains the `triangle` Launcher example and the `game` dynamic library placeholder. |
+| `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0 and 1.1, including session ownership and scoped diagnostic reporting. |
+| `triangle-example` | `examples/triangle` | Contains the `triangle` Launcher and a minimal SDK Game Module. |
 
 The root workspace shares package metadata, dependency versions, a lockfile,
 and the `target/` directory. Engine library dependencies flow from
-`pulsar-host` through `pulsar-runtime` to `pulsar-renderer`. The Host depends
-on `winit`. Rendering uses `wgpu` and `raw-window-handle`. It uses `pollster`
-to wait for adapter and device requests during native initialization.
+`pulsar-host` through `pulsar-runtime` to `pulsar-renderer`. The Host uses
+`winit` for the event loop and `libloading` to open the Game Module. Both the
+Host and SDK depend on `pulsar-api` for the ABI contract. Rendering uses
+`wgpu` and `raw-window-handle`. It uses `pollster` to wait for adapter and
+device requests during native initialization.
 
-The `triangle-example` package is the default workspace member. From the
-repository root, `cargo run --example triangle` launches the demonstration.
-The Launcher uses `pulsar-host` as a development dependency through its native
-Rust API. It resolves the repository root from its Cargo manifest directory
-and passes that path as the application root for the shared `content/`
-directory. The current executable runs the Renderer's internal triangle path
-through the Host and Runtime.
-
-The dependency-free Game Module placeholder builds as a separate `game`
-`cdylib` target. Build it with `cargo build -p triangle-example --lib`.
-Cargo writes the development artifacts under `target/`. The deployed filenames
-used by the planned Host are specified under
-[Application layout](#application-layout).
+The `triangle-example` package is the default workspace member. Its Launcher
+uses the Host's native Rust API and passes the repository root as the
+application root for the shared `content/` directory. Its Game Module links
+the SDK and exports the ABI entry point from a separate `game` `cdylib`
+target. The module initializes an empty World, and the Renderer draws the
+triangle through the Runtime. See the [build and staging instructions](../../README.md#getting-started).
 
 The Host creates and keeps an `Arc<Window>` for platform events and redraws.
 It supplies the Runtime with an owned display handle and a shared
@@ -137,7 +122,7 @@ tools can supply handles from their own windowing code and use the Runtime
 directly.
 
 Workspace crates communicate through native Rust interfaces. The
-C-compatible ABI is reserved for the planned dynamic Game Module boundary.
+C-compatible ABI is reserved for the dynamic Game Module boundary.
 
 ### Planned Cargo workspace
 
@@ -251,7 +236,7 @@ gameplay mechanics and rules, world simulation, quests, dialogue, narrative
 systems, interactions, and events. It accesses engine functionality through
 the Engine API and requests game content by logical name.
 
-The Host owns the planned lifecycle of the library and module instance.
+The Host owns the lifecycle of the library and module instance.
 
 1. **Discover and validate.** Resolve `bin/game.dll` on Windows or
    `bin/game.so` on Linux beneath the caller's application root. Open the
@@ -267,9 +252,11 @@ The Host owns the planned lifecycle of the library and module instance.
    once per scheduled gameplay frame with a frame index, monotonic elapsed
    time since initialization, and time since the previous frame call. The
    first frame's delta is zero. The Host then drives Runtime rendering when
-   presentation is available. The Host controls scheduling and the module
-   decides what happens in the game. Fixed simulation steps and background
-   ticking are separate design decisions.
+   presentation is available. The current Host schedules a gameplay frame
+   for each redraw of a visible, nonzero-sized window and requests another
+   redraw after the frame. The Host controls scheduling and the module decides
+   what happens in the game. Fixed simulation steps and background ticking
+   are separate design decisions.
 4. **Shut down.** Stop new frame calls and drain in-flight work. Call
    shutdown once for a live instance while its library and the Runtime are
    available. After a frame failure, call shutdown only if the result
@@ -634,8 +621,9 @@ The SDK implements ABI major 1 negotiation, scoped diagnostics, token
 ownership, and cleanup. It includes World storage, typed borrows, entity
 scheduling, and entity registration with property descriptors and map-record
 construction adapters. ABI 1.1 adds the catalog capability and GameRules
-metadata registration. GameRules execution, the Host loader, startup content
-operations, and the standalone Map Editor are separate implementation steps.
+metadata registration. The Host loads the module and drives its lifecycle.
+GameRules execution, startup content operations, and the standalone Map
+Editor are separate implementation steps.
 
 ## Subsystem boundaries
 

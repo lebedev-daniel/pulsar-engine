@@ -19,6 +19,7 @@ edition = "2024"
 pulsar-runtime = { path = "pulsar-engine/runtime" }
 pulsar-renderer = { path = "pulsar-engine/renderer" }
 glam = { version = "0.33.12", default-features = false, features = ["std"] }
+libloading = "0.8.9"
 linkme = "0.3.38"
 log = { version = "0.4.35", features = ["std"] }
 naga = { version = "31.0.1", features = ["wgsl-in"] }

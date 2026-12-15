@@ -1,6 +1,9 @@
-//! Native application execution and window lifecycle for the Engine Runtime.
+//! Native application execution and lifecycle for the Runtime and Game Module.
+
+mod game_module;
 
 use std::error::Error;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,6 +15,8 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
+use self::game_module::GameModule;
+
 type HostError = Box<dyn Error + Send + Sync>;
 
 // Preserve the historical log target for existing filters.
@@ -19,7 +24,7 @@ const LOG_TARGET: &str = "engine_host";
 
 /// Application settings supplied by the consuming executable.
 pub struct StartupConfig {
-    /// Resolved application root. The Runtime mounts its `content` directory.
+    /// Application root containing `content/` and the deployed Game Module in `bin/`.
     pub application_root: PathBuf,
     /// Title of the application window.
     pub window_title: String,
@@ -35,7 +40,7 @@ pub struct StartupConfig {
 /// # Errors
 ///
 /// Returns errors from event loop creation or execution, window creation,
-/// Runtime initialization, or rendering.
+/// Runtime initialization or rendering, and the Game Module lifecycle.
 pub fn run(config: StartupConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Keep the logger and filter if the application has already registered one.
     let _ = EngineLogger::init(log::LevelFilter::Info);
@@ -48,13 +53,14 @@ pub fn run(config: StartupConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
         application: None,
         error: None,
     };
-    event_loop.run_app(&mut host)?;
+    let result = event_loop.run_app(&mut host);
+    host.stop_application();
     log::info!(target: LOG_TARGET, "Engine Host stopped");
 
-    if let Some(error) = host.error {
+    if let Some(error) = host.error.take() {
         return Err(error);
     }
-
+    result?;
     Ok(())
 }
 
@@ -65,13 +71,15 @@ struct EngineHost {
 }
 
 struct RunningApplication {
+    module: GameModule,
     runtime: EngineRuntime,
     window: Arc<Window>,
     occluded: bool,
 }
 
 impl RunningApplication {
-    fn start(event_loop: &ActiveEventLoop, config: &StartupConfig) -> Result<Self, HostError> {
+    fn new(event_loop: &ActiveEventLoop, config: &StartupConfig) -> Result<Self, HostError> {
+        let module = GameModule::load(&config.application_root)?;
         let (width, height) = config.window_size;
         let attributes = Window::default_attributes()
             .with_title(config.window_title.as_str())
@@ -86,13 +94,65 @@ impl RunningApplication {
         )?;
         let size = window.inner_size();
         runtime.resize(size.width, size.height);
-        window.request_redraw();
 
         Ok(Self {
+            module,
             runtime,
             window,
             occluded: false,
         })
+    }
+
+    fn redraw(&mut self) -> Result<(), HostError> {
+        if self.occluded || self.window.is_minimized() == Some(true) {
+            return Ok(());
+        }
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return Ok(());
+        }
+
+        self.module.run_frame()?;
+        self.runtime.resize(size.width, size.height);
+        self.runtime
+            .render_frame(|| self.window.pre_present_notify())?;
+        self.window.request_redraw();
+        Ok(())
+    }
+}
+
+impl EngineHost {
+    fn start_application(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
+        let application = RunningApplication::new(event_loop, &self.config)?;
+        let application = self.application.insert(application);
+        application.module.initialize()?;
+        application.window.request_redraw();
+        Ok(())
+    }
+
+    fn stop_application(&mut self) {
+        let Some(mut application) = self.application.take() else {
+            return;
+        };
+        let shutdown = application.module.shutdown();
+        if application.module.cleanup_unverified() {
+            // Keep the library, services backing storage, and anything in the
+            // application the module may still need alive until process exit.
+            mem::forget(application);
+        }
+        if let Err(error) = shutdown {
+            if self.error.is_some() {
+                log::error!(target: LOG_TARGET, "{error}");
+            } else {
+                self.error = Some(error);
+            }
+        }
+    }
+}
+
+impl Drop for EngineHost {
+    fn drop(&mut self) {
+        self.stop_application();
     }
 }
 
@@ -102,21 +162,21 @@ impl ApplicationHandler for EngineHost {
             return;
         }
 
-        match RunningApplication::start(event_loop, &self.config) {
-            Ok(application) => self.application = Some(application),
-            Err(error) => {
-                self.error = Some(error);
-                event_loop.exit();
-            }
+        if let Err(error) = self.start_application(event_loop) {
+            self.error = Some(error);
+            event_loop.exit();
         }
     }
 
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        self.application = None;
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.stop_application();
+        if self.error.is_some() {
+            event_loop.exit();
+        }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.application = None;
+        self.stop_application();
     }
 
     fn window_event(
@@ -146,15 +206,8 @@ impl ApplicationHandler for EngineHost {
                     window.request_redraw();
                 }
             }
-            WindowEvent::RedrawRequested
-                if !application.occluded && window.is_minimized() != Some(true) =>
-            {
-                let size = window.inner_size();
-                application.runtime.resize(size.width, size.height);
-                if let Err(error) = application
-                    .runtime
-                    .render_frame(|| window.pre_present_notify())
-                {
+            WindowEvent::RedrawRequested => {
+                if let Err(error) = application.redraw() {
                     self.error = Some(error);
                     event_loop.exit();
                 }
