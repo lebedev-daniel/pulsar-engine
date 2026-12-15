@@ -17,39 +17,22 @@ Renderer draws a colored triangle through `wgpu`.
 
 ## Getting started
 
-Use a current stable Rust toolchain on Linux or Windows. The Triangle
-Launcher uses the checkout as its application root and mounts the shared
-`content/` directory. From the repository root, build and stage the Game
-Module before running the Launcher.
-
-On Linux, Cargo builds `libgame.so` and the Host expects `bin/game.so`.
-
-```bash
-cargo build -p triangle-example --lib
-mkdir -p bin
-cp target/debug/libgame.so bin/game.so
-cargo run --example triangle
-```
-
-On Windows, run these commands in PowerShell.
-
-```powershell
-cargo build -p triangle-example --lib
-New-Item -ItemType Directory -Force bin | Out-Null
-Copy-Item target/debug/game.dll bin/game.dll
-cargo run --example triangle
-```
-
-Run `cargo check --workspace --examples --lib` to check the engine libraries
-and both Triangle targets.
-
-## Building games with Pulsar CLI
-
-Install the CLI from this checkout.
+Use a current stable Rust toolchain on Linux or Windows. From the repository
+root, install the CLI and run the triangle example.
 
 ```bash
 cargo install --path pulsar-cli --locked
+cargo pulsar run
 ```
+
+The CLI discovers `triangle-example` and stages its Launcher, Game Module,
+and the shared `content/` directory. Use `cargo pulsar build` to stage the
+application and print its path without opening a window.
+
+Run `cargo check --workspace` to check the workspace, including both Triangle
+targets.
+
+## Building games with Pulsar CLI
 
 In a game project, declare a `launcher` binary that uses `pulsar-host` and a
 `game` library with `crate-type = ["cdylib"]` that uses `pulsar-sdk`. Put
@@ -73,8 +56,7 @@ the Host loads the module from `bin/game.so` or `bin/game.dll`.
 
 Use `cargo pulsar --help` for command options and the
 [CLI workflow](docs/architecture/system-design.md#pulsar-cli-and-application-layout)
-for workspace discovery, split packages, and staging paths. Use the
-[manual workflow](#getting-started) for the current Triangle example.
+for workspace discovery, split packages, and staging paths.
 
 ## Documentation
 

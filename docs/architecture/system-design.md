@@ -96,7 +96,7 @@ the Runtime directly.
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns the graphics instance, adapter, device, queue, surface, and surface configuration. Records, submits, and presents frames. |
 | `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0 and 1.1, including session ownership and scoped diagnostic reporting. |
 | `pulsar-cli` | `pulsar-cli/` | Builds, stages, and launches applications as a Cargo subcommand. |
-| `triangle-example` | `examples/triangle` | Contains the `triangle` Launcher and a minimal SDK Game Module. |
+| `triangle-example` | `examples/triangle` | Contains the `launcher` binary and a minimal SDK Game Module. |
 
 The root workspace shares package metadata, dependency versions, a lockfile,
 and the `target/` directory. Engine library dependencies flow from
@@ -106,10 +106,12 @@ Host and SDK depend on `pulsar-api` for the ABI contract. Rendering uses
 `wgpu` and `raw-window-handle`. It uses `pollster` to wait for adapter and
 device requests during native initialization.
 
-The `triangle-example` package is the default workspace member. Its Launcher
-uses the Host's native Rust API and passes the repository root as the
-application root for the shared `content/` directory. Its Game Module links
-the SDK and exports the ABI entry point from a separate `game` `cdylib`
+The `triangle-example` package is the default workspace member and the sole
+Pulsar application in the workspace. Its Cargo package metadata points to
+the shared `content/` directory at the repository root. The CLI stages that
+content with the Launcher and Game Module. The Launcher passes its own
+executable directory to the Host as the application root. The Game Module
+links the SDK and exports the ABI entry point from a separate `game` `cdylib`
 target. The module initializes an empty World, and the Renderer draws the
 triangle through the Runtime. See the [build and staging instructions](../../README.md#getting-started).
 

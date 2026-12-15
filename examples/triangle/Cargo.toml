@@ -4,17 +4,18 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[package.metadata.pulsar]
+content = "../../content"
+
 [lib]
 name = "game"
 crate-type = ["cdylib"]
 path = "src/game.rs"
 
-[[example]]
-name = "triangle"
+[[bin]]
+name = "launcher"
 path = "src/launcher.rs"
 
 [dependencies]
-pulsar-sdk = { path = "../../pulsar-sdk" }
-
-[dev-dependencies]
 pulsar-host = { path = "../../pulsar-engine/host" }
+pulsar-sdk = { path = "../../pulsar-sdk" }
