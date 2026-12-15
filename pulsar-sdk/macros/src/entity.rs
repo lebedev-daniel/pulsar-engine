@@ -6,6 +6,8 @@ use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Attribute, Data, DeriveInput, Expr, Field, Lit, LitStr, Member, Path, Type, UnOp};
 
+use crate::nonempty_string;
+
 pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let ident = input.ident;
     if !input.generics.params.is_empty() {
@@ -206,13 +208,6 @@ fn helper_attribute<'a>(
         }
     }
     Ok(found)
-}
-
-fn nonempty_string(value: LitStr) -> syn::Result<LitStr> {
-    if value.value().trim().is_empty() {
-        return Err(syn::Error::new(value.span(), "expected a nonempty string"));
-    }
-    Ok(value)
 }
 
 fn literal_default(value: Expr, support: &TokenStream) -> syn::Result<TokenStream> {

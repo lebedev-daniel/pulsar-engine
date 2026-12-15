@@ -177,9 +177,11 @@ The Engine API is the low-level binary interoperability contract in
 versioned function tables, status codes, and an opaque module state token.
 The Host supplies the services table for reporting diagnostics with a severity,
 target, and message. The module supplies the lifecycle table for initialization,
-frame execution, and consuming shutdown. Runtime subsystems expose native Rust
-interfaces to the Host and keep their implementation types private. The API
-crate is an internal dependency of the boundary adapters. The
+frame execution, and consuming shutdown. ABI 1.1 adds the optional
+`describe_gameplay` entry after the full ABI 1.0 table prefix. Runtime
+subsystems expose native Rust interfaces to the Host and keep their
+implementation types private. The API crate is an internal dependency of
+the boundary adapters. The
 [ABI declarations and contracts](../../pulsar-engine/api/src/lib.rs) specify
 the signatures, ownership rules, and status values.
 
@@ -225,12 +227,14 @@ lifetime of service borrows explicit.
 ### Engine SDK
 
 The Engine SDK in `pulsar-sdk` is the public Rust interface for Game Module
-development. Its ABI 1.0 adapter negotiates discovery, owns the private
+development. Its ABI major 1 adapter negotiates discovery, owns the private
 module session, receives Host frame timing, and consumes the token at
 shutdown. A Game Module declares `pulsar_sdk::export_game_module!()` once
 in its `cdylib` crate root. The declaration defines the ABI export in that
 library. The SDK lends `Services` only for the active lifecycle call and
-translates synchronous diagnostic results into Rust errors.
+translates synchronous diagnostic results into Rust errors. Catalog
+discovery reads the linked registrations before initialization or after
+certified shutdown.
 
 The planned gameplay framework adds the module-side registry, World
 construction, entity storage, GameRules, lifecycle dispatch, and typed
@@ -474,26 +478,28 @@ GameRules are stored separately and borrow the World directly.
 `pulsar_sdk::prelude` exposes the gameplay traits, derives, contexts,
 identifiers, `Transform`, and its `glam` math types. `Entity` and `GameRules`
 are `'static` traits with a `TYPE_ID` constant of their respective ID type.
-`EntityBehavior: Entity` and `GameRulesBehavior: GameRules` provide a default
-successful `init(&mut self, &mut InitContext<'_>) -> Result<(), InitError>`.
-`TickEntity: EntityBehavior` and `TickGameRules: GameRulesBehavior` each
-require `tick(&mut self, &mut TickContext<'_>)`.
+`EntityBehavior: Entity` provides a default successful
+`init(&mut self, &mut InitContext<'_>) -> Result<(), InitError>`.
+`TickEntity: EntityBehavior` requires `tick(&mut self, &mut TickContext<'_>)`.
+The planned `GameRulesBehavior: GameRules` and
+`TickGameRules: GameRulesBehavior` use the corresponding signatures.
 
 | Derive or helper attribute | Contract |
 | --- | --- |
 | `#[derive(Entity)]` with `#[entity(name = "…", tick, crate = path)]` | Generates the ID from the defining Rust path. The name defaults to the Rust type name. `tick` selects a checked `TickEntity` adapter. `crate` can override the SDK path for a renamed dependency. |
-| `#[derive(GameRules)]` with `#[game_rules(id = "…", name = "…", default, tick, crate = path)]` | Requires an explicit UUID and uses the same name and crate conventions as the entity derive. `default` selects the fallback rules for the Game Module. `tick` selects a checked `TickGameRules` adapter. |
+| `#[derive(GameRules)]` with `#[game_rules(id = "…", name = "…", default, crate = path)]` | Registers metadata for an explicit hyphenated UUID and uses the same name and crate conventions as the entity derive. `default` marks the fallback rules for the Game Module. The planned `tick` option requires GameRules execution support. |
 | `#[property]` or `#[property(key = "…", default = literal)]` | Registers an editable entity field. The key defaults to the Rust field name. An explicit key preserves a published key after a field rename. |
 
-The derives support concrete structs. They generate the identity trait
-implementation, one static registration, a factory using the type's
-`Default` implementation, and typed dispatch adapters. The entity derive
-also generates property descriptors and typed field assignments. The
-developer implements behavior separately. A derive sees the struct it is
-attached to, so the `tick` flag selects the adapter and lets the compiler
-check the trait bound. Generated items use scoped names and SDK-qualified
-paths. A hidden SDK re-export and `linkme`'s crate-path override let the
-developer depend on `pulsar-sdk` alone.
+The derives support concrete module-scope structs and generate the identity
+trait implementation and one static registration. The entity derive also
+generates a factory using the type's `Default` implementation, property
+descriptors, typed field assignments, and typed dispatch adapters. The
+developer implements entity behavior separately. The entity `tick` flag
+selects the adapter and lets the compiler check the trait bound. The
+GameRules registration carries the ID, defining path, display name, and
+default flag for discovery. Generated items use scoped names and
+SDK-qualified paths. A hidden SDK re-export and `linkme`'s crate-path
+override let the developer depend on `pulsar-sdk` alone.
 
 The Game Module uses `pulsar_sdk::export_game_module!()` once to export the
 ABI entry point without supplying a type list. The SDK declares separate
@@ -624,12 +630,12 @@ and retains the library and state under the ABI rules.
 
 ### Gameplay implementation sequence
 
-The SDK foundation implements the ABI 1.0 adapter for negotiation, scoped
-diagnostics, token ownership, and cleanup. The next step adds World storage,
-typed borrows, GameRules, and scheduling. Derives, distributed registration,
-property descriptors, and map-record construction adapters follow. The
-catalog capability, Host loader, startup content operations, and standalone
-Map Editor are separate implementation steps.
+The SDK implements ABI major 1 negotiation, scoped diagnostics, token
+ownership, and cleanup. It includes World storage, typed borrows, entity
+scheduling, and entity registration with property descriptors and map-record
+construction adapters. ABI 1.1 adds the catalog capability and GameRules
+metadata registration. GameRules execution, the Host loader, startup content
+operations, and the standalone Map Editor are separate implementation steps.
 
 ## Subsystem boundaries
 
@@ -753,19 +759,40 @@ records before publishing a World. The editor writes authored values when
 it places a record so a later change to a type's default leaves existing
 placements intact.
 
-A future compatible ABI minor revision will need an optional module-table
-entry for this catalog. The proposed `describe_gameplay` operation accepts
-a caller-owned byte buffer, a fixed-width capacity, and an output size.
-It supports querying the required size and filling a bounded buffer with a
-versioned UTF-8 JSON catalog. The catalog describes entity type IDs, display
-names, properties, and selectable GameRules IDs and defaults. Its encoding
-is independent of the map format. The operation has explicit size and
-failure postconditions and requires no gameplay token or Host services.
-ABI 1.0 declares no catalog capability and retains its current contracts.
+ABI 1.1 exposes `describe_gameplay` through an optional module-table entry.
+The consumer queries the required size and fills a caller-owned buffer with
+exactly that many UTF-8 bytes. The SDK publishes full payloads after registry
+validation and serialization succeed. Insufficient capacity leaves the
+buffer untouched and reports the required size. Errors can report UTF-8
+diagnostics in separate caller-owned storage. Sizes count bytes with no NUL
+terminator. See the [API contract](../../pulsar-engine/api/src/lib.rs) for
+buffer shapes, output postconditions, and cleanup. An ABI 1.0 negotiation
+or a 1.1 table with the capability clear means discovery is unavailable.
+
+The JSON schema is versioned independently of the ABI and map format.
+Schema 1 has a top-level `schema_version` of `1`, `entities` and `game_rules`
+arrays, and `default_game_rules_type_id`. Both arrays are empty when there
+are no registrations. The default is either a listed GameRules ID or
+`null`. Each entity or GameRules record contains `type_id`, `rust_path`, and
+`display_name`. Entity IDs are sixteen lowercase hex digits without a
+prefix. GameRules IDs are lowercase hyphenated UUIDs. Entities are ordered
+by their numeric ID and rules by their UUID bytes.
+
+Each entity has a `properties` array ordered by the UTF-8 bytes of its
+keys. Each property contains `key`, `kind`, and the boolean `required`.
+Required properties omit `default`. Other properties include `default`,
+with `null` representing the empty `entity_reference` default. The other
+kinds are `bool`, `i32`, finite `f32`, and `string`, with corresponding JSON
+boolean, number, or string defaults. Catalog readers ignore unknown object
+fields, report unsupported schema versions, and preserve unknown or
+unsupported property kinds and existing authored values as unresolved.
+The SDK emits compact JSON with a fixed field order for a linked image.
 
 The editor validates the version, table prefix, capability, slot bounds,
-alignment, and function pointer before querying. Callers complete all
-in-flight calls and discard the module table and pointers before unloading.
+alignment, and function pointer before querying. Callers serialize dispatch
+on the main thread, complete all in-flight calls, and discard the module
+table and pointers before unloading. Uncertified cleanup prohibits further
+module calls and retains the library under the lifecycle contract.
 The copied catalog is editor-owned data and needs no module code to release
 it. A future module reload negotiates a fresh session and obtains a fresh
 catalog. State transfer would resolve persistent IDs against the new World.
@@ -782,9 +809,8 @@ before implementation.
   their operations are proposed.
 - **CLI workflow** — Review the staging path and retention policy. Define
   target selection for split-package layouts when that workflow is needed.
-- **Map Editor ABI** — Define the optional catalog entry's wire schema,
-  size and error contracts, and unload behavior. Review startup map
-  selection and VFS-backed content services as separate Engine API changes.
+- **Startup content API** — Review startup map selection and VFS-backed
+  content services as separate Engine API changes.
 - **Asset storage** — Choose the package format, compression strategy,
   indexing mechanism, and how package mounts interact with loose asset mounts,
   including precedence across backends.

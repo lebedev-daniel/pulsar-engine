@@ -37,6 +37,23 @@
 //! the table header have fixed layouts within the major version. An
 //! incompatible change requires a new major and entry symbol.
 //!
+//! # Gameplay catalog
+//!
+//! From ABI 1.1, a module may advertise [`CAPABILITY_DESCRIBE_GAMEPLAY`] and
+//! supply [`GameModuleApiV1_1::describe_gameplay`]. The slot returns a copy of
+//! linked registration metadata. It uses no lifecycle token or Host services.
+//! A consumer may call it before initialization or after certified shutdown
+//! while the module is loaded. Consumers serialize boundary calls on the main
+//! thread and prohibit reentry. They drain calls and discard the table and
+//! function pointers before unload. The copied bytes belong to the consumer
+//! and can outlive the module.
+//!
+//! An uncertified lifecycle result also prohibits catalog calls and retains
+//! the library under the lifecycle rules below. A catalog
+//! [`CLEANUP_INCOMPLETE`] or a result outside that operation's contract
+//! likewise requires the consumer to stop module calls and retain the library
+//! and any state the module can still reach.
+//!
 //! # Lifecycle and ownership
 //!
 //! Each provider owns its immutable table and keeps it valid for the session
@@ -100,9 +117,12 @@ pub const ABI_MAJOR: u32 = 1;
 /// Lowest ABI minor version defined by this crate.
 pub const ABI_MIN_MINOR: u32 = 0;
 /// Highest ABI minor version defined by this crate.
-pub const ABI_MAX_MINOR: u32 = 0;
+pub const ABI_MAX_MINOR: u32 = 1;
 /// NUL-terminated export name for the major-1 [`GameModuleEntryFn`].
 pub const GAME_MODULE_ENTRY_SYMBOL: &[u8] = b"pulsar_game_module_v1\0";
+
+/// The module table supplies the optional gameplay catalog slot in ABI 1.1.
+pub const CAPABILITY_DESCRIBE_GAMEPLAY: u32 = 1 << 0;
 
 /// Integer result of an ABI call. Each operation defines its permitted values.
 #[repr(transparent)]
@@ -121,6 +141,8 @@ pub const FAILED: Status = Status(3);
 pub const PANICKED: Status = Status(4);
 /// The operation cannot certify cleanup or continued state validity.
 pub const CLEANUP_INCOMPLETE: Status = Status(5);
+/// The catalog buffer is too small. The operation reports the required size.
+pub const BUFFER_TOO_SMALL: Status = Status(6);
 
 /// Integer severity of a diagnostic sent through [`ReportDiagnosticFn`].
 #[repr(transparent)]
@@ -252,7 +274,7 @@ pub type ShutdownFn = unsafe extern "C" fn(
     state: *mut c_void,
 ) -> Status;
 
-/// Module-owned functions callable by the Host.
+/// The ABI 1.0 prefix of the module-owned function table.
 #[repr(C)]
 pub struct GameModuleApi {
     /// Size, version, and capabilities of the module lifecycle table.
@@ -263,6 +285,68 @@ pub struct GameModuleApi {
     pub run_frame: Option<RunFrameFn>,
     /// Required in ABI 1.0.
     pub shutdown: Option<ShutdownFn>,
+}
+
+/// Optional caller-owned diagnostic output for [`DescribeGameplayFn`].
+///
+/// Null `data`, zero `capacity`, and null `out_size` disable diagnostics.
+/// With an aligned, non-null `out_size`, null `data` and zero `capacity`
+/// request the diagnostic length only. Otherwise `data` must be non-null
+/// and `capacity` positive. The size slot reports the full diagnostic
+/// length. The operation copies a diagnostic only when it fits in full.
+#[repr(C)]
+pub struct CatalogDiagnosticBuffer {
+    /// Storage for UTF-8 bytes with no terminating NUL.
+    pub data: *mut u8,
+    /// Byte capacity of `data`.
+    pub capacity: u32,
+    /// Output byte length, excluding any terminator.
+    pub out_size: *mut u32,
+}
+
+/// Queries or copies a UTF-8 JSON catalog with an independent schema version.
+///
+/// Pass null `buffer` and zero `capacity` for a size query. For a fill,
+/// supply a non-null `buffer` and positive `capacity`. `out_size` must be
+/// non-null and aligned. Capacities and reported lengths cannot exceed the
+/// smaller of `u32::MAX` and `isize::MAX`. Lengths count exact UTF-8 bytes
+/// and exclude a terminating NUL.
+///
+/// | Result | Catalog output | Enabled diagnostic output |
+/// | --- | --- | --- |
+/// | [`OK`] | Writes the exact size. A fill writes that many bytes and leaves any remaining capacity untouched. | Writes size zero and leaves bytes untouched. |
+/// | [`BUFFER_TOO_SMALL`] | Writes the required size and leaves bytes untouched. | Writes size zero and leaves bytes untouched. |
+/// | [`INVALID_ARGUMENT`] | Leaves size and bytes untouched. | Leaves size and bytes untouched. |
+/// | [`FAILED`], [`PANICKED`], [`CLEANUP_INCOMPLETE`] | Leaves size and bytes untouched. | Writes the full diagnostic size and copies the diagnostic only if it fits. |
+///
+/// [`FAILED`] covers registry validation, serialization, or an unrepresentable
+/// catalog length. A size query and fill for the same linked registrations
+/// return the same length. The consumer may retry with a larger diagnostic
+/// buffer after a certified failure. An absent capability has no callable
+/// slot.
+///
+/// # Safety
+///
+/// Every enabled size slot must be exclusively writable for one `u32`.
+/// Each nonempty buffer must be exclusively writable for the advertised
+/// capacity in one allocation. All output ranges must be disjoint and live
+/// for the call. The module retains none of the pointers and does not read
+/// from the output storage. The consumer validates the slot and keeps the
+/// module loaded until the call returns.
+pub type DescribeGameplayFn = unsafe extern "C" fn(
+    buffer: *mut u8,
+    capacity: u32,
+    out_size: *mut u32,
+    diagnostic: CatalogDiagnosticBuffer,
+) -> Status;
+
+/// Module table extension for the optional ABI 1.1 gameplay catalog.
+#[repr(C)]
+pub struct GameModuleApiV1_1 {
+    /// The complete ABI 1.0 layout. Its header describes the provided table.
+    pub v1_0: GameModuleApi,
+    /// Optional slot guarded by [`CAPABILITY_DESCRIBE_GAMEPLAY`].
+    pub describe_gameplay: Option<DescribeGameplayFn>,
 }
 
 /// Host-owned output written by successful module discovery.

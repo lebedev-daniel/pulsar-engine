@@ -13,27 +13,29 @@
 //! initialization.
 
 mod abi;
+mod catalog;
 mod gameplay;
 mod services;
 mod session;
 
 pub use gameplay::{
-    CommandError, Entity, EntityBehavior, EntityId, EntityTypeId, InitContext, InitError,
-    MapEntityId, MapId, Quat, TickContext, TickEntity, Transform, Vec3, World,
+    CommandError, Entity, EntityBehavior, EntityId, EntityTypeId, GameRules, GameRulesTypeId,
+    InitContext, InitError, MapEntityId, MapId, Quat, TickContext, TickEntity, Transform, Vec3,
+    World,
 };
-pub use pulsar_sdk_macros::Entity;
+pub use pulsar_sdk_macros::{Entity, GameRules};
 pub use services::{DiagnosticLevel, ServiceError, Services};
 
 /// Types and derives used by Game Module gameplay code.
 pub mod prelude {
     pub use crate::{
-        CommandError, DiagnosticLevel, Entity, EntityBehavior, EntityId, EntityTypeId, InitContext,
-        InitError, MapEntityId, MapId, Quat, ServiceError, Services, TickContext, TickEntity,
-        Transform, Vec3, World,
+        CommandError, DiagnosticLevel, Entity, EntityBehavior, EntityId, EntityTypeId, GameRules,
+        GameRulesTypeId, InitContext, InitError, MapEntityId, MapId, Quat, ServiceError, Services,
+        TickContext, TickEntity, Transform, Vec3, World,
     };
 }
 
-/// Exports the ABI 1.0 entry point from the Game Module's `cdylib`.
+/// Exports the ABI major 1 entry point from the Game Module's `cdylib`.
 ///
 /// Invoke once at the library crate root. The name `pulsar_game_module_v1` is
 /// reserved for this entry point in the linked Game Module. Keep the symbol
@@ -77,7 +79,8 @@ pub mod __private {
         PropertyDefault, PropertyDescriptor, PropertyError, PropertyValues, finish_properties,
     };
     pub use crate::gameplay::registry::{
-        ENTITY_REGISTRATIONS, EntityRegistration, init_entity, tick_entity,
+        ENTITY_REGISTRATIONS, EntityRegistration, GAME_RULES_REGISTRATIONS, GameRulesRegistration,
+        init_entity, tick_entity,
     };
     pub use linkme;
     pub use pulsar_api::{GameModuleDescriptor, Status};

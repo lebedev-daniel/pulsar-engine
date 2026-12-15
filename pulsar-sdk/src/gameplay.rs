@@ -12,6 +12,26 @@ pub use world::{CommandError, EntityId, InitContext, TickContext, World};
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EntityTypeId(pub u64);
 
+/// Persistent identity of a registered GameRules type, stored in UUID byte order.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct GameRulesTypeId(pub [u8; 16]);
+
+impl fmt::Display for GameRulesTypeId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let uuid = u128::from_be_bytes(self.0);
+        write!(
+            formatter,
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            (uuid >> 96) as u32,
+            (uuid >> 80) as u16,
+            (uuid >> 64) as u16,
+            (uuid >> 48) as u16,
+            uuid & 0x0000_ffff_ffff_ffff
+        )
+    }
+}
+
 /// Persistent identity of a map asset.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MapId(u64);
@@ -39,6 +59,11 @@ impl Transform {
 /// Type identity supplied by `#[derive(Entity)]`.
 pub trait Entity: 'static {
     const TYPE_ID: EntityTypeId;
+}
+
+/// Type identity supplied by `#[derive(GameRules)]`.
+pub trait GameRules: 'static {
+    const TYPE_ID: GameRulesTypeId;
 }
 
 /// Initialization behavior for an entity.

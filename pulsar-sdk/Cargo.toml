@@ -8,4 +8,6 @@ glam.workspace = true
 linkme.workspace = true
 pulsar-api = { path = "../pulsar-engine/api" }
 pulsar-sdk-macros = { path = "macros" }
+serde.workspace = true
+serde_json.workspace = true
 slotmap.workspace = true

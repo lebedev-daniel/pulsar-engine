@@ -1,32 +1,45 @@
 use std::ffi::c_void;
 use std::mem::{self, offset_of, size_of};
 use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
 use pulsar_api::{
-    ABI_MAJOR, AbiVersion, CLEANUP_INCOMPLETE, EngineServices, FAILED, FrameInfo, GameModuleApi,
+    ABI_MAJOR, AbiVersion, BUFFER_TOO_SMALL, CAPABILITY_DESCRIBE_GAMEPLAY, CLEANUP_INCOMPLETE,
+    CatalogDiagnosticBuffer, EngineServices, FAILED, FrameInfo, GameModuleApi, GameModuleApiV1_1,
     GameModuleDescriptor, INCOMPATIBLE_ABI, INVALID_ARGUMENT, OK, PANICKED, ReportDiagnosticFn,
     Status, TableHeader,
 };
 
+use crate::catalog::{self, MAX_BUFFER_SIZE};
 use crate::services::Services;
 use crate::session::ModuleSession;
 
-const VERSION: AbiVersion = AbiVersion {
-    major: ABI_MAJOR,
-    minor: 0,
+const CATALOG_MINOR: u32 = 1;
+
+static LIFECYCLE_V1_0: GameModuleApi = lifecycle::<0>(size_of::<GameModuleApi>() as u32, 0);
+static LIFECYCLE_V1_1: GameModuleApiV1_1 = GameModuleApiV1_1 {
+    v1_0: lifecycle::<CATALOG_MINOR>(
+        size_of::<GameModuleApiV1_1>() as u32,
+        CAPABILITY_DESCRIBE_GAMEPLAY,
+    ),
+    describe_gameplay: Some(describe_gameplay),
 };
 
-static LIFECYCLE: GameModuleApi = GameModuleApi {
-    header: TableHeader {
-        byte_size: size_of::<GameModuleApi>() as u32,
-        version: VERSION,
-        capabilities: 0,
-    },
-    initialize: Some(initialize),
-    run_frame: Some(run_frame),
-    shutdown: Some(shutdown),
-};
+const fn lifecycle<const MINOR: u32>(byte_size: u32, capabilities: u32) -> GameModuleApi {
+    GameModuleApi {
+        header: TableHeader {
+            byte_size,
+            version: AbiVersion {
+                major: ABI_MAJOR,
+                minor: MINOR,
+            },
+            capabilities,
+        },
+        initialize: Some(initialize::<MINOR>),
+        run_frame: Some(run_frame::<MINOR>),
+        shutdown: Some(shutdown::<MINOR>),
+    }
+}
 
 /// Negotiates and writes the descriptor for a Game Module ABI major 1 export.
 ///
@@ -48,13 +61,22 @@ pub unsafe fn discover_v1(
         {
             return Err(INVALID_ARGUMENT);
         }
-        if !(min_minor..=max_minor).contains(&VERSION.minor) {
+        let supported = min_minor..=max_minor;
+        let (minor, lifecycle) = if supported.contains(&CATALOG_MINOR) {
+            // Cast from the full allocation so optional slot reads retain its provenance.
+            (CATALOG_MINOR, (&raw const LIFECYCLE_V1_1).cast())
+        } else if supported.contains(&0) {
+            (0, &raw const LIFECYCLE_V1_0)
+        } else {
             return Err(INCOMPATIBLE_ABI);
-        }
+        };
 
         Ok(GameModuleDescriptor {
-            version: VERSION,
-            lifecycle: &raw const LIFECYCLE,
+            version: AbiVersion {
+                major: ABI_MAJOR,
+                minor,
+            },
+            lifecycle,
         })
     });
 
@@ -70,9 +92,72 @@ pub unsafe fn discover_v1(
 }
 
 /// # Safety
+/// The caller supplies live, exclusively writable, disjoint outputs according
+/// to the catalog ABI. Calls are serialized on the main thread.
+unsafe extern "C" fn describe_gameplay(
+    buffer: *mut u8,
+    capacity: u32,
+    out_size: *mut u32,
+    diagnostic: CatalogDiagnosticBuffer,
+) -> Status {
+    if !valid_catalog_buffer(buffer, capacity)
+        || out_size.is_null()
+        || !out_size.is_aligned()
+        || !valid_catalog_buffer(diagnostic.data, diagnostic.capacity)
+        || !diagnostic.out_size.is_aligned()
+        || (diagnostic.out_size.is_null() && diagnostic.capacity != 0)
+    {
+        return INVALID_ARGUMENT;
+    }
+
+    let prepared = contain_unwind(PANICKED, || Ok(catalog::build()));
+    let (status, message): (Status, &[u8]) = match &prepared {
+        Ok(Ok(bytes)) => {
+            // The bounded writer keeps lengths representable in the ABI.
+            let size = bytes.len() as u32;
+            let status = if buffer.is_null() {
+                OK
+            } else if capacity < size {
+                BUFFER_TOO_SMALL
+            } else {
+                // SAFETY: The caller grants exclusive access to this buffer.
+                // Its capacity covers the initialized, disjoint payload.
+                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len()) };
+                OK
+            };
+            // SAFETY: The checked size slot is aligned and exclusively
+            // writable, and cannot overlap either buffer.
+            unsafe { out_size.write(size) };
+            (status, b"")
+        }
+        Ok(Err(message)) => (FAILED, message),
+        Err(PANICKED) => (PANICKED, b"gameplay catalog preparation panicked"),
+        Err(status) => (*status, b"gameplay catalog cleanup could not be certified"),
+    };
+
+    if !diagnostic.out_size.is_null() {
+        let size = message.len() as u32;
+        if size != 0 && size <= diagnostic.capacity {
+            // SAFETY: Positive capacity requires a non-null buffer. The
+            // validated range is writable and disjoint from the message.
+            unsafe { ptr::copy_nonoverlapping(message.as_ptr(), diagnostic.data, message.len()) };
+        }
+        // SAFETY: The enabled size slot was checked for alignment and the
+        // caller keeps it exclusively writable for the call.
+        unsafe { diagnostic.out_size.write(size) };
+    }
+    status
+}
+
+fn valid_catalog_buffer(data: *mut u8, capacity: u32) -> bool {
+    data.is_null() == (capacity == 0)
+        && usize::try_from(capacity).is_ok_and(|capacity| capacity <= MAX_BUFFER_SIZE)
+}
+
+/// # Safety
 /// The Host supplies service arguments under the ABI contract and an aligned,
 /// exclusively writable, null-initialized token slot.
-unsafe extern "C" fn initialize(
+unsafe extern "C" fn initialize<const MINOR: u32>(
     services: *const EngineServices,
     context: *mut c_void,
     out_state: *mut *mut c_void,
@@ -92,7 +177,7 @@ unsafe extern "C" fn initialize(
         // SAFETY: The Host lends the table and context for this call. The
         // scoped service validation precedes creation of any instance state.
         let session = unsafe {
-            with_services(services, context, |mut services| {
+            with_services::<MINOR, _>(services, context, |mut services| {
                 ModuleSession::new(&mut services)
             })
         };
@@ -117,7 +202,7 @@ unsafe extern "C" fn initialize(
 /// # Safety
 /// The Host supplies the unchanged live session token and valid service
 /// arguments. Calls are serialized on the main thread, with no reentry.
-unsafe extern "C" fn run_frame(
+unsafe extern "C" fn run_frame<const MINOR: u32>(
     services: *const EngineServices,
     context: *mut c_void,
     state: *mut c_void,
@@ -139,7 +224,7 @@ unsafe extern "C" fn run_frame(
             // SAFETY: The Host lends both service arguments for this call. The
             // scoped service borrow ends before returning to the Host.
             let dispatch = unsafe {
-                with_services(services, context, |mut services| {
+                with_services::<MINOR, _>(services, context, |mut services| {
                     session.run_frame(frame.into(), &mut services)
                 })
             };
@@ -158,7 +243,7 @@ unsafe extern "C" fn run_frame(
 /// The Host supplies the unchanged live session token and valid service
 /// arguments. All frame dispatch has stopped and this is the only shutdown
 /// call for the token.
-unsafe extern "C" fn shutdown(
+unsafe extern "C" fn shutdown<const MINOR: u32>(
     services: *const EngineServices,
     context: *mut c_void,
     state: *mut c_void,
@@ -173,7 +258,7 @@ unsafe extern "C" fn shutdown(
         // Host has stopped dispatch and calls shutdown exactly once.
         let session = unsafe { Box::from_raw(session) };
         // SAFETY: The Host keeps the table and context available for shutdown.
-        let validation = unsafe { with_services(services, context, |_| ()) };
+        let validation = unsafe { with_services::<MINOR, _>(services, context, |_| ()) };
         drop(session);
         validation.map_err(|_| FAILED)
     })
@@ -191,7 +276,7 @@ enum ServiceArgumentsError {
 /// accurately advertised bytes, and a valid context for the duration of this
 /// call. It supplies valid nullable C function pointers in populated slots.
 /// Service access is on the main thread and prohibits reentry.
-unsafe fn with_services<R>(
+unsafe fn with_services<const MINOR: u32, R>(
     services: *const EngineServices,
     context: *mut c_void,
     use_services: impl for<'call> FnOnce(Services<'call>) -> R,
@@ -208,7 +293,10 @@ unsafe fn with_services<R>(
     let byte_size = header.byte_size as usize;
     let slot_offset = offset_of!(EngineServices, report_diagnostic);
     let slot_end = slot_offset + size_of::<Option<ReportDiagnosticFn>>();
-    if header.version != VERSION || byte_size < size_of::<EngineServices>() || byte_size < slot_end
+    if header.version.major != ABI_MAJOR
+        || header.version.minor != MINOR
+        || byte_size < size_of::<EngineServices>()
+        || byte_size < slot_end
     {
         return Err(ServiceArgumentsError::Incompatible);
     }

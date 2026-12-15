@@ -31,7 +31,7 @@ pub(crate) struct ModuleSession {
 
 impl ModuleSession {
     pub(crate) fn new(services: &mut Services<'_>) -> Result<Self, ()> {
-        let registry = Registry::from_linked_entities().map_err(|error| {
+        let registry = Registry::from_linked_registrations().map_err(|error| {
             let _ = services.report(DiagnosticLevel::Error, module_path!(), &error.to_string());
         })?;
         let world = World::new().ok_or_else(|| {
