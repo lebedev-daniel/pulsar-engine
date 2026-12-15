@@ -162,40 +162,53 @@ unsafe extern "C" fn initialize<const MINOR: u32>(
     context: *mut c_void,
     out_state: *mut *mut c_void,
 ) -> Status {
-    // The candidate owns only Rust values with infallible destruction. Until
-    // publication, a failure leaves the output untouched and no live session.
-    let candidate = contain_unwind(PANICKED, || {
-        if out_state.is_null() || !out_state.is_aligned() {
-            return Err(INVALID_ARGUMENT);
-        }
-        // SAFETY: The aligned slot contains an initialized pointer according to
-        // the Host's contract, and the Host grants access for this call.
-        if !unsafe { out_state.read() }.is_null() {
-            return Err(INVALID_ARGUMENT);
-        }
+    if out_state.is_null() || !out_state.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: The aligned slot contains an initialized pointer according to
+    // the Host's contract, and the Host grants access for this call.
+    if !unsafe { out_state.read() }.is_null() {
+        return INVALID_ARGUMENT;
+    }
 
-        // SAFETY: The Host lends the table and context for this call. The
-        // scoped service validation precedes creation of any instance state.
-        let session = unsafe {
-            with_services::<MINOR, _>(services, context, |mut services| {
-                ModuleSession::new(&mut services)
-            })
-        };
-        let session = session.map_err(|error| match error {
-            ServiceArgumentsError::Invalid => INVALID_ARGUMENT,
-            ServiceArgumentsError::Incompatible => INCOMPATIBLE_ABI,
-        })?;
-        session.map(Box::new).map_err(|()| FAILED)
-    });
+    // Keep ownership outside the unwind boundary so a failing callback and
+    // the destruction of its partial state have separate panic boundaries.
+    let mut candidate = None;
+    let result = contain_unwind(
+        PANICKED,
+        AssertUnwindSafe(|| {
+            // SAFETY: The Host lends the table and context for this call. The
+            // scoped service validation precedes creation of any instance state.
+            unsafe {
+                with_services::<MINOR, _>(services, context, |mut services| {
+                    let session = ModuleSession::new(&mut services).map_err(|()| FAILED)?;
+                    candidate
+                        .insert(session)
+                        .initialize_game_rules(&mut services)
+                        .map_err(|()| FAILED)
+                })
+            }
+            .map_err(|error| match error {
+                ServiceArgumentsError::Invalid => INVALID_ARGUMENT,
+                ServiceArgumentsError::Incompatible => INCOMPATIBLE_ABI,
+            })?
+        }),
+    );
 
-    match candidate {
-        Ok(session) => {
+    match (result, candidate) {
+        (Ok(()), Some(session)) => {
             // SAFETY: The Host's checked slot is still exclusively writable.
             // The token carries the module's allocation until consuming shutdown.
-            unsafe { out_state.write(Box::into_raw(session).cast()) };
+            unsafe { out_state.write(Box::into_raw(Box::new(session)).cast()) };
             OK
         }
-        Err(status) => status,
+        (Ok(()), None) => FAILED,
+        (Err(CLEANUP_INCOMPLETE), candidate) => {
+            mem::forget(candidate);
+            CLEANUP_INCOMPLETE
+        }
+        (Err(status), Some(session)) => drop_session(session).err().unwrap_or(status),
+        (Err(status), None) => status,
     }
 }
 
@@ -259,11 +272,32 @@ unsafe extern "C" fn shutdown<const MINOR: u32>(
         let session = unsafe { Box::from_raw(session) };
         // SAFETY: The Host keeps the table and context available for shutdown.
         let validation = unsafe { with_services::<MINOR, _>(services, context, |_| ()) };
-        drop(session);
+        drop_session(*session)?;
         validation.map_err(|_| FAILED)
     })
     .err()
     .unwrap_or(OK)
+}
+
+fn drop_session(session: ModuleSession) -> Result<(), Status> {
+    let (world, game_rules) = session.into_gameplay();
+    // Drop entities before GameRules. Keep their panic boundaries separate so
+    // a GameRules destructor cannot run while an entity panic is unwinding.
+    let world_result = contain_unwind(
+        CLEANUP_INCOMPLETE,
+        AssertUnwindSafe(move || {
+            drop(world);
+            Ok(())
+        }),
+    );
+    let rules_result = contain_unwind(
+        CLEANUP_INCOMPLETE,
+        AssertUnwindSafe(move || {
+            drop(game_rules);
+            Ok(())
+        }),
+    );
+    world_result.and(rules_result)
 }
 
 enum ServiceArgumentsError {

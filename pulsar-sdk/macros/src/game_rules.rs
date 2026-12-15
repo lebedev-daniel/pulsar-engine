@@ -33,12 +33,6 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     }
 
     let options = GameRulesOptions::parse(&input.attrs)?;
-    let id = options.id.ok_or_else(|| {
-        syn::Error::new(
-            ident.span(),
-            "GameRules requires `#[game_rules(id = \"…\")]`",
-        )
-    })?;
     let sdk = options
         .sdk
         .unwrap_or_else(|| syn::parse_quote!(::pulsar_sdk));
@@ -46,12 +40,21 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let type_name = LitStr::new(&ident.unraw().to_string(), ident.span());
     let display_name = options.name.unwrap_or_else(|| type_name.clone());
     let is_default = options.is_default;
+    let tick = if options.tick {
+        quote!(::core::option::Option::Some(#support::tick_game_rules::<#ident>))
+    } else {
+        quote!(::core::option::Option::None)
+    };
     let value = Ident::new("value", Span::mixed_site());
     let path = quote!(::core::concat!(::core::module_path!(), "::", #type_name));
+    let id = match options.id {
+        Some(id) => quote!(#sdk::GameRulesTypeId([#(#id),*])),
+        None => quote!(#support::game_rules_type_id(#path)),
+    };
 
     Ok(quote! {
         impl #sdk::GameRules for #ident {
-            const TYPE_ID: #sdk::GameRulesTypeId = #sdk::GameRulesTypeId([#(#id),*]);
+            const TYPE_ID: #sdk::GameRulesTypeId = #id;
         }
 
         const _: () = {
@@ -65,6 +68,9 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 path: #path,
                 name: #display_name,
                 is_default: #is_default,
+                construct: #support::construct_game_rules::<#ident>,
+                init: #support::init_game_rules::<#ident>,
+                tick: #tick,
             };
         };
     })
@@ -76,6 +82,7 @@ struct GameRulesOptions {
     name: Option<LitStr>,
     sdk: Option<Path>,
     is_default: bool,
+    tick: bool,
 }
 
 impl GameRulesOptions {
@@ -107,8 +114,8 @@ impl GameRulesOptions {
                 options.sdk = Some(meta.value()?.call(Path::parse_mod_style)?);
             } else if meta.path.is_ident("default") && !options.is_default {
                 options.is_default = true;
-            } else if meta.path.is_ident("tick") {
-                return Err(meta.error("the `tick` option requires GameRules execution support"));
+            } else if meta.path.is_ident("tick") && !options.tick {
+                options.tick = true;
             } else {
                 return Err(meta.error("unknown or repeated GameRules option"));
             }

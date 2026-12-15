@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use slotmap::{SlotMap, new_key_type};
 
-use super::registry::{EntityRegistration, Registry};
+use super::registry::{EntityRegistration, GameRulesInstance, Registry};
 use super::{Entity, EntityBehavior, EntityTypeId, InitError, MapEntityId, MapId, Transform};
 use crate::{DiagnosticLevel, Services};
 
@@ -156,13 +156,41 @@ impl World {
             .filter(|record| record.serial == id.serial)
     }
 
+    pub(crate) fn initialize_game_rules(
+        &mut self,
+        game_rules: &mut GameRulesInstance,
+        services: &mut Services<'_>,
+    ) -> Result<(), InitError> {
+        let mut context = InitContext {
+            world: self,
+            services: services.reborrow(),
+            entity_id: None,
+        };
+        (game_rules.registration.init)(game_rules.value.as_mut(), &mut context)
+    }
+
     pub(crate) fn step(
         &mut self,
         registry: &Registry,
+        game_rules: Option<&mut GameRulesInstance>,
         tick_index: u64,
         delta: Duration,
         services: &mut Services<'_>,
     ) {
+        if let Some(game_rules) = game_rules
+            && let Some(tick) = game_rules.registration.tick
+        {
+            let mut context = TickContext {
+                world: self,
+                registry,
+                services: services.reborrow(),
+                entity_id: None,
+                tick_index,
+                delta,
+            };
+            tick(game_rules.value.as_mut(), &mut context);
+        }
+
         for index in 0..self.schedule.len() {
             let id = self.schedule[index];
             let tick = self.records[id.key]
@@ -174,7 +202,7 @@ impl World {
                 world: checkout.world,
                 registry,
                 services: services.reborrow(),
-                entity_id: id,
+                entity_id: Some(id),
                 tick_index,
                 delta,
             };
@@ -247,7 +275,7 @@ impl World {
         let mut context = InitContext {
             world: checkout.world,
             services: services.reborrow(),
-            entity_id: id,
+            entity_id: Some(id),
         };
         let value = checkout
             .value
@@ -323,16 +351,17 @@ impl Drop for Checkout<'_> {
     }
 }
 
-/// Scoped access during entity initialization.
+/// Scoped access during GameRules or entity initialization.
 pub struct InitContext<'a> {
     world: &'a mut World,
     services: Services<'a>,
-    entity_id: EntityId,
+    entity_id: Option<EntityId>,
 }
 
 impl<'a> InitContext<'a> {
+    /// Returns the initializing entity's handle, if this is an entity callback.
     pub fn entity_id(&self) -> Option<EntityId> {
-        Some(self.entity_id)
+        self.entity_id
     }
 
     pub fn map_id(&self) -> Option<MapId> {
@@ -343,8 +372,9 @@ impl<'a> InitContext<'a> {
         self.world.resolve_map_entity(id)
     }
 
+    /// Borrows the initializing entity's transform, if this is an entity callback.
     pub fn transform_mut(&mut self) -> Option<&mut Transform> {
-        self.world.transform_mut(self.entity_id)
+        self.world.transform_mut(self.entity_id?)
     }
 
     pub fn services(&mut self) -> &mut Services<'a> {
@@ -357,14 +387,15 @@ pub struct TickContext<'a> {
     world: &'a mut World,
     registry: &'a Registry,
     services: Services<'a>,
-    entity_id: EntityId,
+    entity_id: Option<EntityId>,
     tick_index: u64,
     delta: Duration,
 }
 
 impl<'a> TickContext<'a> {
+    /// Returns the ticking entity's handle, if this is an entity callback.
     pub fn entity_id(&self) -> Option<EntityId> {
-        Some(self.entity_id)
+        self.entity_id
     }
 
     pub fn tick_index(&self) -> u64 {

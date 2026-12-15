@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use pulsar_api::FrameInfo;
 
-use crate::gameplay::registry::Registry;
+use crate::gameplay::registry::{GameRulesInstance, Registry};
 use crate::{DiagnosticLevel, Services, World};
 
 pub(crate) struct FrameTiming {
@@ -25,6 +25,7 @@ pub(crate) struct InvalidFrameTiming;
 
 pub(crate) struct ModuleSession {
     world: World,
+    game_rules: Option<GameRulesInstance>,
     registry: Registry,
     last_frame: Option<FrameTiming>,
 }
@@ -43,9 +44,29 @@ impl ModuleSession {
         })?;
         Ok(Self {
             world,
+            game_rules: None,
             registry,
             last_frame: None,
         })
+    }
+
+    pub(crate) fn initialize_game_rules(&mut self, services: &mut Services<'_>) -> Result<(), ()> {
+        let Some(registration) = self.registry.default_game_rules_registration() else {
+            return Ok(());
+        };
+        let game_rules = self.game_rules.insert(GameRulesInstance {
+            registration,
+            value: (registration.construct)(),
+        });
+        self.world
+            .initialize_game_rules(game_rules, services)
+            .map_err(|error| {
+                let _ = services.report(
+                    DiagnosticLevel::Error,
+                    registration.path,
+                    &error.to_string(),
+                );
+            })
     }
 
     pub(crate) fn run_frame(
@@ -64,13 +85,22 @@ impl ModuleSession {
             return Err(InvalidFrameTiming);
         }
 
-        self.world
-            .step(&self.registry, frame.frame_index, frame.delta, services);
+        self.world.step(
+            &self.registry,
+            self.game_rules.as_mut(),
+            frame.frame_index,
+            frame.delta,
+            services,
+        );
         self.last_frame = Some(frame);
         Ok(())
     }
 
     pub(crate) fn cleanup_uncertain(&self) -> bool {
         self.world.cleanup_uncertain()
+    }
+
+    pub(crate) fn into_gameplay(self) -> (World, Option<GameRulesInstance>) {
+        (self.world, self.game_rules)
     }
 }

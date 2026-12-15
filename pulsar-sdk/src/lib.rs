@@ -10,7 +10,8 @@
 //! The SDK owns the module session and borrows the Host's [`Services`] during
 //! each lifecycle call. Derive [`Entity`](derive@Entity) for module-scope
 //! structs to register their type. Implement [`EntityBehavior`] to provide
-//! initialization.
+//! initialization. A module can register default [`GameRules`](derive@GameRules)
+//! to run World-wide behavior, including creating the first entities.
 
 mod abi;
 mod catalog;
@@ -19,9 +20,9 @@ mod services;
 mod session;
 
 pub use gameplay::{
-    CommandError, Entity, EntityBehavior, EntityId, EntityTypeId, GameRules, GameRulesTypeId,
-    InitContext, InitError, MapEntityId, MapId, Quat, TickContext, TickEntity, Transform, Vec3,
-    World,
+    CommandError, Entity, EntityBehavior, EntityId, EntityTypeId, GameRules, GameRulesBehavior,
+    GameRulesTypeId, InitContext, InitError, MapEntityId, MapId, Quat, TickContext, TickEntity,
+    TickGameRules, Transform, Vec3, World,
 };
 pub use pulsar_sdk_macros::{Entity, GameRules};
 pub use services::{DiagnosticLevel, ServiceError, Services};
@@ -30,8 +31,8 @@ pub use services::{DiagnosticLevel, ServiceError, Services};
 pub mod prelude {
     pub use crate::{
         CommandError, DiagnosticLevel, Entity, EntityBehavior, EntityId, EntityTypeId, GameRules,
-        GameRulesTypeId, InitContext, InitError, MapEntityId, MapId, Quat, ServiceError, Services,
-        TickContext, TickEntity, Transform, Vec3, World,
+        GameRulesBehavior, GameRulesTypeId, InitContext, InitError, MapEntityId, MapId, Quat,
+        ServiceError, Services, TickContext, TickEntity, TickGameRules, Transform, Vec3, World,
     };
 }
 
@@ -74,14 +75,14 @@ macro_rules! export_game_module {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::abi::discover_v1;
-    pub use crate::gameplay::entity_type_id;
     pub use crate::gameplay::properties::{
         PropertyDefault, PropertyDescriptor, PropertyError, PropertyValues, finish_properties,
     };
     pub use crate::gameplay::registry::{
         ENTITY_REGISTRATIONS, EntityRegistration, GAME_RULES_REGISTRATIONS, GameRulesRegistration,
-        init_entity, tick_entity,
+        construct_game_rules, init_entity, init_game_rules, tick_entity, tick_game_rules,
     };
+    pub use crate::gameplay::{entity_type_id, game_rules_type_id};
     pub use linkme;
     pub use pulsar_api::{GameModuleDescriptor, Status};
 }

@@ -112,8 +112,10 @@ the shared `content/` directory at the repository root. The CLI stages that
 content with the Launcher and Game Module. The Launcher passes its own
 executable directory to the Host as the application root. The Game Module
 links the SDK and exports the ABI entry point from a separate `game` `cdylib`
-target. The module initializes an empty World, and the Renderer draws the
-triangle through the Runtime. See the [build and staging instructions](../../README.md#getting-started).
+target. The module starts with an empty World and default GameRules. The
+rules create a `Spinner` entity on the first step, and the entity reports its
+initialization and first tick. The Renderer draws the triangle through the
+Runtime. See the [build and staging instructions](../../README.md#getting-started).
 
 The Host creates and keeps an `Arc<Window>` for platform events and redraws.
 It supplies the Runtime with an owned display handle and a shared
@@ -223,11 +225,11 @@ translates synchronous diagnostic results into Rust errors. Catalog
 discovery reads the linked registrations before initialization or after
 certified shutdown.
 
-The planned gameplay framework adds the module-side registry, World
-construction, entity storage, GameRules, lifecycle dispatch, and typed
-engine resource handles. The Game Module defines the concrete game types.
-The Host and standalone Map Editor validate and call the ABI, and the
-Runtime owns engine subsystem state.
+The SDK provides the module-side registry, World construction, entity
+storage, and lifecycle dispatch for entities and default GameRules. The
+Game Module defines the concrete game types. The Host validates and calls
+the ABI, and the Runtime owns engine subsystem state. Typed engine resource
+handles and the standalone Map Editor are planned.
 See [Gameplay World](#gameplay-world) and
 [Map Editor discovery](#map-editor-discovery).
 
@@ -461,11 +463,11 @@ the next cache miss. To reread a cached asset, unload it and load it again.
 
 ## Gameplay World
 
-In the planned framework, each Game Module session owns a registry and one
-active World at a time. The World owns live entity records. The private SDK
-state for that World also owns its optional GameRules, tick schedule, and
-pending commands. The Host holds the opaque session token. All game-specific
-Rust values are allocated, borrowed, and destroyed inside the Game Module.
+Each Game Module session owns a registry and one active World at a time.
+The World owns live entity records. The private SDK state for that World
+also owns its optional GameRules, tick schedule, and pending commands. The
+Host holds the opaque session token. All game-specific Rust values are
+allocated, borrowed, and destroyed inside the Game Module.
 
 Each entity is an ordinary Rust object with its own state and behavior.
 Traits define lifecycle callbacks. Entities compose smaller values and
@@ -482,7 +484,7 @@ representation is independent of the gameplay World.
 | Identifier | Scope and purpose |
 | --- | --- |
 | `EntityTypeId` | Persistent identity of a registered entity type. The derive generates this `u64` newtype from the defining Rust path. |
-| `GameRulesTypeId` | Explicit UUID for a registered GameRules type. Its identity survives a Rust rename, crate move, or rebuild. |
+| `GameRulesTypeId` | UUID for a registered GameRules type. The derive generates it from the defining Rust path unless `id` supplies a UUID. |
 | `MapId` | Persistent identity of a map asset, independent of its VFS path. |
 | `MapEntityId` | Persistent identity of an authored entity within its map. |
 | `EntityId` | Opaque generational handle for one live entity in one World. |
@@ -502,9 +504,17 @@ of editor display names and re-exports. Authored records that refer to an
 old ID become unresolved if that ID is absent from the registry. Entity type
 migration mechanisms are deferred until needed.
 
-The GameRules derive parses its UUID literal into 16 bytes. Persistent data
-uses the corresponding registered type ID. Rust `TypeId` can check concrete
+The GameRules derive uses the same defining path as the entity derive. It
+hashes the path's UTF-8 bytes at compile time with [128-bit FNV-1a]. The SDK
+stores the hash in big-endian byte order and sets the version and variant
+bits for [UUIDv8]. Changing the defining path changes the generated ID.
+Authors can pin a published ID with `#[game_rules(id = "…")]` before renaming
+or moving the type. The derive parses that UUID literal into 16 bytes.
+Persistent data uses the registered type ID. Rust `TypeId` can check concrete
 types inside the module.
+
+[128-bit FNV-1a]: https://www.rfc-editor.org/rfc/rfc9923.html#section-5
+[UUIDv8]: https://www.rfc-editor.org/rfc/rfc9562.html#section-5.8
 
 The World stores records in a `slotmap::SlotMap` with one boxed game value
 per entry. Each `EntityId` contains a World identity, a private slot key,
@@ -533,25 +543,26 @@ are `'static` traits with a `TYPE_ID` constant of their respective ID type.
 `EntityBehavior: Entity` provides a default successful
 `init(&mut self, &mut InitContext<'_>) -> Result<(), InitError>`.
 `TickEntity: EntityBehavior` requires `tick(&mut self, &mut TickContext<'_>)`.
-The planned `GameRulesBehavior: GameRules` and
+`GameRulesBehavior: GameRules` and
 `TickGameRules: GameRulesBehavior` use the corresponding signatures.
 
 | Derive or helper attribute | Contract |
 | --- | --- |
 | `#[derive(Entity)]` with `#[entity(name = "…", tick, crate = path)]` | Generates the ID from the defining Rust path. The name defaults to the Rust type name. `tick` selects a checked `TickEntity` adapter. `crate` can override the SDK path for a renamed dependency. |
-| `#[derive(GameRules)]` with `#[game_rules(id = "…", name = "…", default, crate = path)]` | Registers metadata for an explicit hyphenated UUID and uses the same name and crate conventions as the entity derive. `default` marks the fallback rules for the Game Module. The planned `tick` option requires GameRules execution support. |
+| `#[derive(GameRules)]` with `#[game_rules(id = "…", name = "…", default, tick, crate = path)]` | Generates a UUID from the defining Rust path. An optional hyphenated `id` overrides the generated UUID. `name` and `crate` follow the entity derive conventions. `default` marks the module fallback. `tick` selects a checked `TickGameRules` adapter. |
 | `#[property]` or `#[property(key = "…", default = literal)]` | Registers an editable entity field. The key defaults to the Rust field name. An explicit key preserves a published key after a field rename. |
 
 The derives support concrete module-scope structs and generate the identity
 trait implementation and one static registration. The entity derive also
 generates a factory using the type's `Default` implementation, property
 descriptors, typed field assignments, and typed dispatch adapters. The
-developer implements entity behavior separately. The entity `tick` flag
-selects the adapter and lets the compiler check the trait bound. The
-GameRules registration carries the ID, defining path, display name, and
-default flag for discovery. Generated items use scoped names and
-SDK-qualified paths. A hidden SDK re-export and `linkme`'s crate-path
-override let the developer depend on `pulsar-sdk` alone.
+developer implements entity behavior separately. A registered GameRules type
+implements `Default` and `GameRulesBehavior`. The GameRules registration
+carries a factory and lifecycle adapters alongside its ID, defining path,
+display name, and default flag. Each derive's `tick` flag selects the tick
+adapter and lets the compiler check the trait bound. Generated items use
+scoped names and SDK-qualified paths. A hidden SDK re-export and `linkme`'s
+crate-path override let the developer depend on `pulsar-sdk` alone.
 
 The Game Module uses `pulsar_sdk::export_game_module!()` once to export the
 ABI entry point without supplying a type list. The SDK declares separate
@@ -628,10 +639,10 @@ impl TickEntity for Door {
 `InitContext` exposes `entity_id`, `map_id`, `resolve_map_entity`,
 `transform_mut` for the current entity, and `services`. `TickContext`
 exposes `entity_id`, `tick_index`, `delta`, `world`, `world_mut`, and
-`services`. `entity_id` returns `None` in GameRules callbacks. The initial
-service operation is `Services::report`, which borrows diagnostic text and
-translates ABI results into `ServiceError`. `InitError::new` takes a
-message and owns it.
+`services`. In GameRules callbacks, `entity_id` and `InitContext::transform_mut`
+return `None`. The initial service operation is `Services::report`, which
+borrows diagnostic text and translates ABI results into `ServiceError`.
+`InitError::new` takes a message and owns it.
 
 The tick context exposes three structural operations.
 
@@ -659,18 +670,19 @@ mutations and runtime-created entities stay in that World. Unloading the
 map destroys its World, including entities created at runtime. The file
 format and streaming model are separate design work.
 
-The SDK constructs at most one GameRules value per World. It selects the
-map's explicit rules ID when present, then the module's declared default
-when present. A World can run with no rules. An unknown explicit rules ID
-is a load error. Rules use the same scoped access to World state and engine
-services as entities. World-wide policy belongs in rules, and entity
-behavior belongs with the concrete game objects.
+The SDK constructs at most one GameRules value per World. The startup World
+uses the module's declared default when present and runs without rules when
+the module declares no default. Future map loading selects the map's explicit
+rules ID when present, with an unknown ID reported as a load error. Rules use
+the same scoped access to World state and engine services as entities.
+World-wide policy belongs in rules, and entity behavior belongs with the
+concrete game objects.
 
 | Phase | Contract |
 | --- | --- |
-| Prepare | Validate the map records, reserve all authored identities, construct values, and resolve references in a candidate World. ABI 1.0 can initialize an empty World. Startup map selection and content access need future Engine API operations. |
+| Prepare | The startup adapter creates an empty World and constructs its default GameRules if present. Future map loading will validate records, reserve authored identities, construct entity values, and resolve references in a candidate World. |
 | Initialize | Run GameRules `init`, then entity `init` in `MapEntityId` order. Initialization can resolve authored references and change the current entity's transform. Peer gameplay state is available during `tick`. Publish only after all initialization succeeds. An ordinary failure drops the candidate. A failed replacement leaves the active World in place. |
-| Tick | Run tick-enabled GameRules first, then active tick-enabled entities in insertion order. The schedule contains only eligible entities. Reactivation appends the entity. The first adapter can submit one simulation step per ABI `run_frame`, including the first zero delta. Tick timing and index are simulation values. The Host controls scheduling independently of render presentation. Fixed steps and catch-up remain open. |
+| Tick | Run tick-enabled GameRules first, then active tick-enabled entities in insertion order. The schedule contains only eligible entities. Reactivation appends the entity. The adapter submits one simulation step per ABI `run_frame`, including the first zero delta. Tick timing and index are simulation values. The Host controls scheduling independently of render presentation. Fixed steps and catch-up remain open. |
 | Commit | Apply structural commands in submission order after the step. An entity queued for removal can still resolve and tick during that step. Removal invalidates the handle at commit. A later command for a just-removed entity has no effect. Newly initialized entities can tick in the next step. An ordinary runtime creation failure drops the candidate entity and reports a diagnostic. Other queued commands can continue. |
 | Unload | Stop dispatch, dispose of pending values, invalidate World lookups, drop entities, then drop GameRules. A replacement gets a fresh World identity. Owned Rust state uses `Drop`. Any future service-dependent cleanup needs a contract while services remain available. |
 
@@ -685,10 +697,11 @@ and retains the library and state under the ABI rules.
 The SDK implements ABI major 1 negotiation, scoped diagnostics, token
 ownership, and cleanup. It includes World storage, typed borrows, entity
 scheduling, and entity registration with property descriptors and map-record
-construction adapters. ABI 1.1 adds the catalog capability and GameRules
-metadata registration. The Host loads the module and drives its lifecycle.
-GameRules execution, startup content operations, and the standalone Map
-Editor are separate implementation steps.
+construction adapters. It initializes and runs the registered default
+GameRules on ABI 1.0 and 1.1. ABI 1.1 adds catalog discovery for entity and
+GameRules registrations. The Host loads the module and drives its lifecycle.
+Startup content operations and the standalone Map Editor are separate
+implementation steps.
 
 ## Subsystem boundaries
 

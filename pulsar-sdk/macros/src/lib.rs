@@ -13,11 +13,13 @@ pub fn derive_entity(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Registers catalog metadata for a concrete GameRules type declared in a module.
+/// Registers a concrete GameRules type that implements `Default` and `GameRulesBehavior`.
 ///
-/// `#[game_rules(id = "…")]` requires a hyphenated UUID. Optional arguments
+/// The ID defaults to a UUID derived from the defining Rust path. Use
+/// `#[game_rules(id = "…")]` with a hyphenated UUID to pin an ID. Other options
 /// are `name = "…"` for a display name, `default` for the module fallback,
-/// and `crate = path` for a renamed SDK dependency.
+/// `tick` for a type that implements `TickGameRules`, and `crate = path` for
+/// a renamed SDK dependency.
 #[proc_macro_derive(GameRules, attributes(game_rules))]
 pub fn derive_game_rules(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);

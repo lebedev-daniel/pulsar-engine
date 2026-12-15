@@ -78,6 +78,18 @@ pub trait TickEntity: EntityBehavior {
     fn tick(&mut self, ctx: &mut TickContext<'_>);
 }
 
+/// Initialization behavior for a World's GameRules.
+pub trait GameRulesBehavior: GameRules {
+    fn init(&mut self, _ctx: &mut InitContext<'_>) -> Result<(), InitError> {
+        Ok(())
+    }
+}
+
+/// Per-step behavior selected by `#[game_rules(tick)]`.
+pub trait TickGameRules: GameRulesBehavior {
+    fn tick(&mut self, ctx: &mut TickContext<'_>);
+}
+
 /// A gameplay value could not be initialized.
 #[derive(Debug)]
 pub struct InitError(String);
@@ -107,4 +119,21 @@ pub const fn entity_type_id(path: &str) -> EntityTypeId {
         index += 1;
     }
     EntityTypeId(hash)
+}
+
+#[doc(hidden)]
+pub const fn game_rules_type_id(path: &str) -> GameRulesTypeId {
+    let bytes = path.as_bytes();
+    let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128;
+    let mut index = 0;
+    while index < bytes.len() {
+        hash ^= bytes[index] as u128;
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+        index += 1;
+    }
+
+    let mut id = hash.to_be_bytes();
+    id[6] = (id[6] & 0x0f) | 0x80; // UUID version 8.
+    id[8] = (id[8] & 0x3f) | 0x80; // RFC 9562 variant.
+    GameRulesTypeId(id)
 }
