@@ -7,8 +7,9 @@ the game evolves.
 
 The [engine libraries](pulsar-engine/) in the Cargo workspace are
 `pulsar-api`, `pulsar-host`, `pulsar-runtime`, and `pulsar-renderer`. The
-workspace also includes the standalone [Pulsar SDK](pulsar-sdk/) and a
-triangle example. The SDK provides the Game Module side of ABI 1.0 and 1.1.
+workspace also includes the standalone [Pulsar SDK](pulsar-sdk/),
+[Pulsar CLI](pulsar-cli/), and a triangle example. The SDK provides the Game
+Module side of ABI 1.0 and 1.1.
 A consuming executable supplies its application root and window settings to
 the Engine Host. The Host loads the deployed Game Module and calls it before
 rendering each frame. The example uses a minimal SDK module while the
@@ -42,24 +43,43 @@ cargo run --example triangle
 Run `cargo check --workspace --examples --lib` to check the engine libraries
 and both Triangle targets.
 
-## Planned game workflow
+## Building games with Pulsar CLI
 
-The Pulsar CLI will be available as `cargo pulsar`. `cargo pulsar run` will
-build, stage, and launch the development application. `cargo pulsar build`
-will stage the development application, and `cargo pulsar build --release`
-will stage a release build.
+Install the CLI from this checkout.
 
-The staged application will have a `launcher` (`launcher.exe` on Windows)
-and a `content/` directory. The Host loads the deployed Game Module from
-`bin/game.so` on Linux or `bin/game.dll` on Windows. On Linux, staging gives
-the Cargo artifact `libgame.so` its deployed name `game.so`. Native Launchers
-can prepare the same layout independently and pass the application root to
-the Host explicitly.
+```bash
+cargo install --path pulsar-cli --locked
+```
+
+In a game project, declare a `launcher` binary that uses `pulsar-host` and a
+`game` library with `crate-type = ["cdylib"]` that uses `pulsar-sdk`. Put
+loose assets in `content/` beside the application manifest. Resolve the
+application root in the Launcher from the parent of `std::env::current_exe()`
+and pass it to the Host as `StartupConfig::application_root`.
+
+```bash
+cargo pulsar run
+cargo pulsar run --release -- --game-argument
+cargo pulsar build
+cargo pulsar build --release --out-dir dist
+```
+
+`run` launches a fresh development tree and uses the source content directory
+through a link when the filesystem permits it. Use `run --copy-content` for
+an independent copy. `build` always copies content and prints the absolute
+application root. The staged Launcher is `launcher` on Linux or
+`launcher.exe` on Windows. It starts directly from its staged directory and
+the Host loads the module from `bin/game.so` or `bin/game.dll`.
+
+Use `cargo pulsar --help` for command options and the
+[CLI workflow](docs/architecture/system-design.md#pulsar-cli-and-application-layout)
+for workspace discovery, split packages, and staging paths. Use the
+[manual workflow](#getting-started) for the current Triangle example.
 
 ## Documentation
 
-- [System design](docs/architecture/system-design.md) covers the current engine
-  and the planned workspace, Game Module, SDK, CLI, and development tools.
+- [System design](docs/architecture/system-design.md) covers the engine, Game
+  Module, SDK, CLI, and planned development tools.
 - [Rust coding standards](docs/code-standards/rust.md) explain ownership,
   borrowing, and resource lifetimes.
 - [AI agent instructions](AGENTS.md) define the human approval process for

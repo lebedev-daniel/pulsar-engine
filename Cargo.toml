@@ -6,6 +6,7 @@ members = [
     "pulsar-engine/renderer",
     "pulsar-sdk",
     "pulsar-sdk/macros",
+    "pulsar-cli",
     "examples/triangle",
 ]
 default-members = ["examples/triangle"]

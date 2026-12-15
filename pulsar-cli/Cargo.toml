@@ -1,0 +1,16 @@
+[package]
+name = "pulsar-cli"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Cargo development and build tool for Pulsar Engine applications"
+
+[[bin]]
+name = "cargo-pulsar"
+path = "src/main.rs"
+
+[dependencies]
+cargo-config2 = "0.1.45"
+clap = { version = "4.6", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true

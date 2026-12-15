@@ -95,6 +95,7 @@ the Runtime directly.
 | `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resizing, frame execution, and shutdown. |
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns the graphics instance, adapter, device, queue, surface, and surface configuration. Records, submits, and presents frames. |
 | `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0 and 1.1, including session ownership and scoped diagnostic reporting. |
+| `pulsar-cli` | `pulsar-cli/` | Builds, stages, and launches applications as a Cargo subcommand. |
 | `triangle-example` | `examples/triangle` | Contains the `triangle` Launcher and a minimal SDK Game Module. |
 
 The root workspace shares package metadata, dependency versions, a lockfile,
@@ -129,7 +130,6 @@ C-compatible ABI is reserved for the dynamic Game Module boundary.
 | Component | Planned package | Planned directory |
 | --- | --- | --- |
 | SDK derives | `pulsar-sdk-macros` | `pulsar-sdk/macros/` |
-| Pulsar CLI | `pulsar-cli` | `pulsar-cli` |
 | Map Editor | `pulsar-map-editor` | `pulsar-map-editor` |
 | Material Editor | `pulsar-material-editor` | `pulsar-material-editor` |
 
@@ -294,7 +294,7 @@ application/
 
 The staged filenames are part of the application layout. For example, Cargo
 currently builds the triangle example's `game` target as `libgame.so` on
-Linux. The CLI will copy a Linux Game Module artifact to `bin/game.so` and a
+Linux. The CLI copies a Linux Game Module artifact to `bin/game.so` and a
 Windows module artifact to `bin/game.dll`. The standard Launcher derives
 the application root from its own executable directory and passes it to the
 native Host API. Applications using the native Host API can prepare the tree
@@ -302,7 +302,7 @@ independently and supply their own resolved root. CLI use is optional.
 
 ### Standard developer workflow
 
-The planned `pulsar-cli` package provides a `cargo-pulsar` executable. Cargo
+The `pulsar-cli` package provides a `cargo-pulsar` executable. Cargo
 invokes it as `cargo pulsar`. The standard project declares a `launcher`
 binary target and a `game` `cdylib` target in one application package, with
 loose assets in `content/` beside its manifest. This workflow requires only
@@ -314,27 +314,90 @@ artifact copying.
 | Command | Behavior |
 | --- | --- |
 | `cargo pulsar run` | Build and stage the development application, run its Launcher, and propagate the exit status. |
+| `cargo pulsar run --release` | Use Cargo's release profile for the development run. |
 | `cargo pulsar build` | Build and stage the development application and print its application root. |
 | `cargo pulsar build --release` | Build with Cargo's release profile, stage a deployment tree, and print its application root. |
 
-The CLI uses versioned `cargo metadata` output to find the application
-package and its targets. It selects the package containing the invocation
-directory, or the sole eligible package at a virtual workspace root. If
-several packages are eligible at the virtual root, it reports the candidates.
-Cargo builds both targets. The CLI reads `compiler-artifact` messages for
-the selected package and targets, using the executable path for the Launcher
-and the platform dynamic library filename for the Game Module. It reports
-missing or ambiguous artifacts and reports the staged path only after a
-successful build and copy.
+Arguments after `run --` go directly to the Launcher. The Launcher runs
+from the staged application root with the calling environment and terminal
+streams. Use `--profile` for a named Cargo profile and Cargo's feature and
+lockfile options to control the build.
+
+### Application discovery
+
+The CLI starts with the nearest Cargo manifest or an explicit
+`--manifest-path`. It reads versioned Cargo metadata and selects the package
+owning the manifest or the sole eligible package at a virtual workspace
+root. Use `--package <NAME>` to choose a workspace member. At a virtual root
+with several candidates, the CLI reports their package names.
+
+The Launcher package declares a normal `pulsar-host` dependency. The Game
+Module package declares a normal `pulsar-sdk` dependency. Projects with
+nonstandard names, shared content, or separate packages can use the
+Launcher package's Cargo metadata.
+
+```toml
+[package.metadata.pulsar]
+launcher = "orbit-desktop"
+game-package = "orbit-game-module"
+content = "../shared-content"
+```
+
+Each key is optional. `launcher` names a binary target and defaults to
+`launcher`. `game-package` names a member of the same workspace and defaults
+to the Launcher package. With a Pulsar metadata table, the library in the
+selected Game Module package must be a `cdylib`. The conventional layout
+uses the name `game`. The two packages must give the Launcher binary a unique
+name across the selected packages. `content` is relative to the Launcher
+manifest and defaults to `content`.
+
+### Cargo targets and artifacts
+
+Cargo builds the selected binary and library in one invocation. The CLI
+reads `compiler-artifact` messages for the selected package IDs and targets.
+It uses the reported executable path for the Launcher and the reported
+dynamic library with the matching platform extension for the Game Module.
+The CLI stages after a successful Cargo exit and reports missing, shared, or
+ambiguous artifacts. Cargo owns build profiles, features, incremental
+compilation, and artifact paths.
 [Cargo metadata](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html) ·
 [Cargo JSON messages](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages)
 
-Each invocation stages the pair of binaries and a copy of the loose content
-in a fresh tree beneath Cargo's target directory. This avoids overwriting a
-running application and leaves a complete tree for the caller at the
-reported path. It also incurs the time and space costs of copying content.
-The CLI prepares the tree. The Host discovers the module and the Runtime
-mounts the content from the application root supplied by the Launcher.
+The CLI selects one built-in Windows or Linux target from `--target`,
+`CARGO_BUILD_TARGET`, Cargo's hierarchical `build.target`, or the compiler
+host. Pass an explicit `--target` when using configuration extensions beyond
+the CLI resolver's coverage. Cargo receives the validated target explicitly
+and uses its target-specific cache. `run` requires the compiler host triple.
+`build` can stage a cross-target compilation with an existing toolchain and
+linker. Linux staging requires a Linux host to preserve executable permissions
+when the alternative host is Windows.
+
+### Staging and retention
+
+The default parent is `<cargo-target-dir>/pulsar/dev/` for development
+and `<cargo-target-dir>/pulsar/dist/` for `build --release` or
+`build --profile release`. The Cargo target directory comes from
+`--target-dir` or Cargo workspace metadata. `build --out-dir` overrides the
+staging parent. Relative command-line paths are based on the directory
+where the command is invoked.
+
+Every invocation gets a fresh directory. The CLI copies both binaries into
+a pending tree and publishes the completed tree as `<id>/application/`.
+`build` copies loose content, including empty directories, and reports
+links and special entries in source content as errors. `run` links the
+source content directory when links are available and copies on unsupported
+filesystems or insufficient privilege. `run --copy-content` always copies.
+A link-backed tree depends on its source directory, and writes through the
+link affect source files. The Runtime mounts the resolved directory through
+the existing VFS.
+
+The CLI owns its lock file and the staging directories it creates. It
+serializes Pulsar builds sharing the same Cargo target directory until
+both binaries are copied, then completes content staging independently.
+Concurrent plain Cargo commands can still replace the same build artifacts.
+The CLI cleans up ordinary failures where possible. Process interruption
+can leave a pending tree, and completed trees are retained for the caller.
+Running Launchers keep their own copies of the executable and library.
 
 ### Implementation sequence
 
@@ -795,8 +858,8 @@ before implementation.
 - **Module boundary** — Review the Host and SDK adapters and the SDK types.
   Define any worker-thread, retained callback, or reload contracts when
   their operations are proposed.
-- **CLI workflow** — Review the staging path and retention policy. Define
-  target selection for split-package layouts when that workflow is needed.
+- **CLI workflow** — Review changes to project discovery, staging, and
+  retention under the project approval workflow.
 - **Startup content API** — Review startup map selection and VFS-backed
   content services as separate Engine API changes.
 - **Asset storage** — Choose the package format, compression strategy,
