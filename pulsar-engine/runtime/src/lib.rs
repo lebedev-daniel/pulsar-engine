@@ -10,12 +10,15 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use engine_renderer::{HasDisplayHandle, HasWindowHandle, Renderer};
+use pulsar_renderer::{HasDisplayHandle, HasWindowHandle, Renderer};
 
 use crate::resources::{ResourceManager, ShaderSource};
 use crate::vfs::Vfs;
 
 type RuntimeError = Box<dyn Error + Send + Sync>;
+
+// Preserve the historical log target for existing filters.
+const LOG_TARGET: &str = "engine_runtime";
 
 /// Owns the subsystems for an active application window.
 pub struct EngineRuntime {
@@ -41,7 +44,7 @@ impl EngineRuntime {
                     format!("Could not mount content directory {content_root:?}: {error}"),
                 )
             })?;
-        log::info!("Mounted content directory {}", content_root.display());
+        log::info!(target: LOG_TARGET, "Mounted content directory {}", content_root.display());
 
         let renderer = Renderer::new(window, display, |path| {
             let handle = resources.load::<ShaderSource>(path)?;

@@ -1,5 +1,5 @@
 [package]
-name = "engine-renderer"
+name = "pulsar-renderer"
 version.workspace = true
 edition.workspace = true
 

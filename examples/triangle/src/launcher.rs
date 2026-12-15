@@ -2,7 +2,7 @@ use std::error::Error;
 use std::io;
 use std::path::Path;
 
-use engine_host::{StartupConfig, run};
+use pulsar_host::{StartupConfig, run};
 
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let application_root = Path::new(env!("CARGO_MANIFEST_DIR"))

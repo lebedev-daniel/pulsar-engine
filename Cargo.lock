@@ -371,34 +371,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
-name = "engine-host"
-version = "0.1.0"
-dependencies = [
- "engine-runtime",
- "log",
- "winit",
-]
-
-[[package]]
-name = "engine-renderer"
-version = "0.1.0"
-dependencies = [
- "log",
- "pollster",
- "raw-window-handle",
- "wgpu",
-]
-
-[[package]]
-name = "engine-runtime"
-version = "0.1.0"
-dependencies = [
- "engine-renderer",
- "log",
- "naga",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1344,6 +1316,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "pulsar-api"
+version = "0.1.0"
+
+[[package]]
+name = "pulsar-host"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "pulsar-runtime",
+ "winit",
+]
+
+[[package]]
+name = "pulsar-renderer"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "pollster",
+ "raw-window-handle",
+ "wgpu",
+]
+
+[[package]]
+name = "pulsar-runtime"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "naga",
+ "pulsar-renderer",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1783,7 +1787,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 name = "triangle-example"
 version = "0.1.0"
 dependencies = [
- "engine-host",
+ "pulsar-host",
 ]
 
 [[package]]

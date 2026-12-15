@@ -4,8 +4,8 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use engine_runtime::EngineRuntime;
-use engine_runtime::logging::EngineLogger;
+use pulsar_runtime::EngineRuntime;
+use pulsar_runtime::logging::EngineLogger;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -13,6 +13,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 type HostError = Box<dyn Error + Send + Sync>;
+
+// Preserve the historical log target for existing filters.
+const LOG_TARGET: &str = "engine_host";
 
 /// Application settings supplied by the consuming executable.
 pub struct StartupConfig {
@@ -36,7 +39,7 @@ pub struct StartupConfig {
 pub fn run(config: StartupConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Keep the logger and filter if the application has already registered one.
     let _ = EngineLogger::init(log::LevelFilter::Info);
-    log::info!("Starting Engine Host");
+    log::info!(target: LOG_TARGET, "Starting Engine Host");
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
@@ -46,7 +49,7 @@ pub fn run(config: StartupConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
         error: None,
     };
     event_loop.run_app(&mut host)?;
-    log::info!("Engine Host stopped");
+    log::info!(target: LOG_TARGET, "Engine Host stopped");
 
     if let Some(error) = host.error {
         return Err(error);

@@ -14,6 +14,9 @@ use self::triangle::Triangle;
 
 type RenderError = Box<dyn Error + Send + Sync>;
 
+// Preserve the historical log target for existing filters.
+const LOG_TARGET: &str = "engine_renderer";
+
 const BACKGROUND: wgpu::Color = wgpu::Color {
     r: 0.025,
     g: 0.04,
@@ -88,7 +91,7 @@ impl Renderer {
                         format!("Graphics device lost while retrying the frame: {reason}").into(),
                     );
                 }
-                log::warn!("Graphics device lost ({reason}). Attempting recovery");
+                log::warn!(target: LOG_TARGET, "Graphics device lost ({reason}). Attempting recovery");
             }
             if device_lost.is_none() {
                 match frame? {
@@ -99,7 +102,7 @@ impl Renderer {
             }
 
             if surface_lost {
-                log::warn!("Rendering surface lost. Recreating the surface");
+                log::warn!(target: LOG_TARGET, "Rendering surface lost. Recreating the surface");
                 self.recreate_surface()?;
             }
             let surface = self
@@ -229,9 +232,10 @@ impl Gpu {
             compatible_surface: Some(surface),
             ..Default::default()
         }))?;
-        if log::log_enabled!(log::Level::Info) {
+        if log::log_enabled!(target: LOG_TARGET, log::Level::Info) {
             let info = adapter.get_info();
             log::info!(
+                target: LOG_TARGET,
                 "Selected graphics adapter {} ({:?})",
                 info.name,
                 info.backend

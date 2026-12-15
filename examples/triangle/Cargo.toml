@@ -14,4 +14,4 @@ name = "triangle"
 path = "src/launcher.rs"
 
 [dev-dependencies]
-engine-host = { path = "../../engine/host" }
+pulsar-host = { path = "../../pulsar-engine/host" }

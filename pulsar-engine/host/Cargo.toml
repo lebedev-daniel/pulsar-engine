@@ -1,9 +1,9 @@
 [package]
-name = "engine-runtime"
+name = "pulsar-host"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-engine-renderer.workspace = true
+pulsar-runtime.workspace = true
 log.workspace = true
-naga.workspace = true
+winit.workspace = true

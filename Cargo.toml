@@ -1,8 +1,9 @@
 [workspace]
 members = [
-    "engine/host",
-    "engine/runtime",
-    "engine/renderer",
+    "pulsar-engine/api",
+    "pulsar-engine/host",
+    "pulsar-engine/runtime",
+    "pulsar-engine/renderer",
     "examples/triangle",
 ]
 default-members = ["examples/triangle"]
@@ -13,8 +14,8 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-engine-runtime = { path = "engine/runtime" }
-engine-renderer = { path = "engine/renderer" }
+pulsar-runtime = { path = "pulsar-engine/runtime" }
+pulsar-renderer = { path = "pulsar-engine/renderer" }
 log = { version = "0.4.35", features = ["std"] }
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 pollster = "1.0.3"

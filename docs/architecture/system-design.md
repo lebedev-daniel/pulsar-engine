@@ -32,22 +32,25 @@ Launcher ──► Engine Host ──► Engine Runtime
 Launcher
   └── calls ─► Engine Host
                ├── starts and stops ──► Engine Runtime
-               └── loads and manages ─► Game Module (game.dll / libgame.so)
+               └── loads and manages ─► Game Module (bin/game.dll or bin/game.so)
 ```
 
-The Game Module implements the rules of Pulsar. The service diagram traces
-its requests through the Engine API to Runtime services and game content.
+Games use a dynamically loaded Game Module to implement their rules. Game
+code uses the Rust SDK and reaches Runtime services exclusively through the
+Engine API. The Host provides the adapter from the Engine API to the native
+Runtime interfaces.
 
 ```text
-Game Module ──► Engine API ──► Engine Runtime
-                                 ├── Rendering
-                                 ├── Physics
-                                 ├── Audio
-                                 ├── Input
-                                 └── Resource management
-                                       └── Virtual File System (VFS)
-                                             ├── Loose assets
-                                             └── Asset packages
+Game Module ──► Engine SDK ──► Engine API ──► Host adapter
+                                               └── Engine Runtime
+                                                     ├── Rendering
+                                                     ├── Physics
+                                                     ├── Audio
+                                                     ├── Input
+                                                     └── Resource management
+                                                           └── Virtual File System (VFS)
+                                                                 ├── Loose assets
+                                                                 └── Asset packages
 ```
 
 ### Engine Host
@@ -55,13 +58,14 @@ Game Module ──► Engine API ──► Engine Runtime
 The Host is a native Rust library. The consuming executable handles startup
 inputs such as command-line arguments, resolves the application root, and
 chooses the window title and initial logical size. It passes these values in
-`StartupConfig` to `engine_host::run` on the main thread. The Host owns the
-window, event loop, and application lifecycle. It passes the application root
-to the Runtime, coordinates Runtime initialization, and drives resize, redraw,
-and shutdown. The Runtime resolves and mounts `content/` beneath the supplied
-root. The root comes from the caller, so this startup path works with any
-repository or deployment layout that provides the required content at that
-location.
+`StartupConfig` to `pulsar_host::run` on the main thread in the current
+implementation. The Host owns the window, event loop, and application
+lifecycle. It passes the application root to the Runtime, coordinates Runtime
+initialization, and drives resize, redraw, and shutdown. The Runtime resolves
+and mounts `content/` beneath the supplied root. The caller will continue to
+set the application root explicitly for games that use the dynamic Game
+Module. The Host and Runtime work from that root independently of Cargo or
+the CLI.
 
 ### Engine Runtime
 
@@ -85,31 +89,32 @@ location. The Game Module decides which in-game event should play that sound.
 ### Engine logging
 
 The Host, Runtime, and Renderer emit diagnostics through the `log` crate.
-The Runtime supplies `engine_runtime::logging::EngineLogger`, which writes
+The Runtime supplies `pulsar_runtime::logging::EngineLogger`, which writes
 the level, target, and message to standard error. During startup, the Host
 installs the logger at `Info` before creating the event loop. If the
 application has already registered a logger, the Host uses that logger and its
 existing filter. Standalone tools can call `EngineLogger::init` before using
 the Runtime directly.
 
-### Cargo workspace
+### Current Cargo workspace
 
 | Package | Directory | Responsibility |
 | --- | --- | --- |
-| `engine-host` | `engine/host` | Library that creates the window, runs the `winit` event loop, and starts and stops the Runtime. |
-| `engine-runtime` | `engine/runtime` | Owns active subsystems and coordinates initialization, resizing, frame execution, and shutdown. |
-| `engine-renderer` | `engine/renderer` | Owns the graphics instance, adapter, device, queue, surface, and surface configuration. Records, submits, and presents frames. |
+| `pulsar-api` | `pulsar-engine/api` | Defines the versioned C ABI between the Engine Host and a Game Module. |
+| `pulsar-host` | `pulsar-engine/host` | Library that creates the window, runs the `winit` event loop, and starts and stops the Runtime. |
+| `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resizing, frame execution, and shutdown. |
+| `pulsar-renderer` | `pulsar-engine/renderer` | Owns the graphics instance, adapter, device, queue, surface, and surface configuration. Records, submits, and presents frames. |
 | `triangle-example` | `examples/triangle` | Contains the `triangle` Launcher example and the `game` dynamic library placeholder. |
 
 The root workspace shares package metadata, dependency versions, a lockfile,
 and the `target/` directory. Engine library dependencies flow from
-`engine-host` through `engine-runtime` to `engine-renderer`. The Host depends
+`pulsar-host` through `pulsar-runtime` to `pulsar-renderer`. The Host depends
 on `winit`. Rendering uses `wgpu` and `raw-window-handle`. It uses `pollster`
 to wait for adapter and device requests during native initialization.
 
 The `triangle-example` package is the default workspace member. From the
 repository root, `cargo run --example triangle` launches the demonstration.
-The Launcher uses `engine-host` as a development dependency through its native
+The Launcher uses `pulsar-host` as a development dependency through its native
 Rust API. It resolves the repository root from its Cargo manifest directory
 and passes that path as the application root for the shared `content/`
 directory. The current executable runs the Renderer's internal triangle path
@@ -118,8 +123,8 @@ through the Host and Runtime.
 The dependency-free Game Module placeholder builds as a separate `game`
 `cdylib` target. Build it with `cargo build -p triangle-example --lib`.
 Cargo writes the development artifacts under `target/`. The deployed filenames
-used by the planned Host are specified under [Game Module](#game-module).
-External game projects choose their own Cargo package layout.
+used by the planned Host are specified under
+[Application layout](#application-layout).
 
 The Host creates and keeps an `Arc<Window>` for platform events and redraws.
 It supplies the Runtime with an owned display handle and a shared
@@ -133,64 +138,205 @@ directly.
 Workspace crates communicate through native Rust interfaces. The
 C-compatible ABI is reserved for the planned dynamic Game Module boundary.
 
+### Planned Cargo workspace
+
+| Component | Planned package | Planned directory |
+| --- | --- | --- |
+| Engine SDK | `pulsar-sdk` | `pulsar-engine/sdk` |
+| Pulsar CLI | `pulsar-cli` | `pulsar-cli` |
+| Map Editor | `pulsar-map-editor` | `pulsar-map-editor` |
+| Material Editor | `pulsar-material-editor` | `pulsar-material-editor` |
+
+These packages will join the single workspace defined by the root
+`Cargo.toml`. All members share workspace dependency declarations,
+`Cargo.lock`, and the target directory. `examples/`, `content/`, and
+`docs/` stay at the repository root. Add each new directory and package
+when its component is implemented. The CLI and editors are standalone
+applications at the repository root.
+
+In the planned workspace, the Launcher links `pulsar-host`, which depends on
+`pulsar-api` and `pulsar-runtime`. The Runtime depends on `pulsar-renderer`.
+The Game Module links `pulsar-sdk`, which depends on `pulsar-api`. The API
+crate has no Runtime or third-party subsystem dependencies. The SDK works
+independently of the Runtime implementation. The CLI invokes Cargo as a
+separate process and interacts with the application through its staged files
+and Launcher. Standalone editors can consume engine libraries through their
+native Rust interfaces.
+
 ### Engine API and module compatibility
 
-The Launcher uses the native Rust Host API to configure and run the
-application. The planned Engine API is the Game Module's only route to
-Runtime services.
+The Engine API is the low-level binary interoperability contract in
+`pulsar-api`. ABI 1.0 defines C-compatible layouts and calling conventions,
+versioned function tables, status codes, and an opaque module state token.
+The Host supplies the services table for reporting diagnostics with a severity,
+target, and message. The module supplies the lifecycle table for initialization,
+frame execution, and consuming shutdown. Runtime subsystems expose native Rust
+interfaces to the Host and keep their implementation types private. The API
+crate is an internal dependency of the boundary adapters. The
+[ABI declarations and contracts](../../pulsar-engine/api/src/lib.rs) specify
+the signatures, ownership rules, and status values.
 
-Keep Runtime internals and third-party types behind that boundary. Prefer
-lightweight handles for engine-owned objects. Each operation must specify
-who owns its inputs and results, how long borrowed data and handles remain
-valid, and who releases resources. Avoid shared ownership and interior
-mutability unless the access requirements justify them.
+The Host and module negotiate compatibility for every load. For major 1,
+the Host calls `pulsar_game_module_v1` and passes its supported minor
+version range and the size of a caller-owned descriptor buffer. The module
+selects the highest mutually supported minor version within that major and
+reports the agreed version and its lifecycle table. The Host validates the
+version, table size, and required entries. The module performs the same
+checks on the Host services table before initializing game state.
+Compatible minor revisions may append function table entries while preserving
+the layouts and semantics of existing types, including records passed by
+value, and existing callback signatures. A consumer reads and validates the
+fixed table header before accessing the available prefix through raw pointers.
+It checks the advertised capability, slot bounds, alignment, and pointer
+before calling an optional entry. Incompatible revisions require a new major
+version and entry point.
 
-The API defines the available operations. The application binary interface
-(ABI) determines how separately built binaries exchange calls and data.
-Rust has no stable native ABI, so the design cannot assume that Rust trait
-objects or native Rust data layouts are compatible across the module boundary.
-Allow for API versioning and compatibility checks before the Host starts
-the game. The details of version negotiation and validation remain open.
+Each side keeps its function table valid for the duration of the module
+session, including shutdown. The module borrows the Host services and context
+during each lifecycle call. The Host may use the opaque instance token from
+successful initialization until shutdown consumes it. The module owns that
+state and can use it to hold its game-specific root object.
 
-The Engine API has two layers. Both must preserve each operation's
-ownership, lifetime, and behavioral contracts.
+Use explicitly laid-out C records, fixed-width scalars and status codes,
+opaque contexts, and pointer-and-length views across the boundary. Keep Rust
+trait objects, owned strings, collections, and types without a stable binary
+representation inside their originating binary. Document who owns each
+input and output, how long each view and handle remains valid, and who releases
+it. Borrowed views expire on return unless the operation specifies a
+different lifetime. The side that allocates memory releases it. Use status
+codes for failure and caller-owned buffers for diagnostic text. Exported
+adapters contain unwinding panics on their originating side. Builds that
+abort on panic can still terminate the process.
 
-- The C-compatible ABI defines the binary interoperability boundary between
-  the Engine Runtime and the Game Module. Calls across the dynamic library
-  boundary must use versioned function tables and types with explicitly
-  defined, C-compatible binary representations. Use opaque or generational
-  handles for engine-owned objects.
-- The Engine SDK provides a safe, idiomatic, strongly typed Rust API on top
-  of the C ABI. Game code should normally use the Rust SDK and leave direct
-  ABI calls to the SDK. Both paths go through the Engine API.
+The Host validates handle kind, owner, and generation before resolving a
+resource. A copied handle does not keep a resource alive. Each module
+instance has its own identity so the Host can reject handles issued to a
+previous instance. Initially, the Host serializes boundary calls on the main
+thread and prohibits reentry. This makes exclusive Runtime access and the
+lifetime of service borrows explicit.
 
-Rust trait objects, owned strings, collections, and other Rust types without
-a stable binary representation must never cross the boundary directly.
-Keep C ABI requirements local to that boundary. Runtime subsystems continue
-to use idiomatic Rust internally.
+### Engine SDK
 
-The interface must support version checks when loading a Game Module,
-including on a future reload.
+The Engine SDK in `pulsar-sdk` is the public Rust interface for Game Module
+development. It provides the module-side adapter and keeps unsafe ABI calls
+behind safe, typed interfaces. It binds service access to the lifecycle call
+that provides it, wraps handles in engine-defined Rust types, and translates
+ABI status codes into Rust errors. Gameplay, scene, entity, and registration
+interfaces can build on these contracts once their operations are defined.
 
 ### Game Module
-
-In the planned architecture, the Engine Host dynamically loads `game.dll` on
-Windows or `libgame.so` on Linux. The Host manages the module's lifetime and
-coordinates initialization and shutdown of the game, module, and Runtime.
-The Host controls when the game runs. The Game Module decides what happens
-in the game.
 
 The module defines game entities and their behavior, character logic,
 gameplay mechanics and rules, world simulation, quests, dialogue, narrative
 systems, interactions, and events. It accesses engine functionality through
 the Engine API and requests game content by logical name.
 
-The dynamic Game Module architecture must support future hot reload of
-gameplay code and dynamic integration with standalone tools such as the Map
-Editor. Keep module lifetimes explicit. Before unloading a module, callers
-must finish calls into it and release objects that require its code for
-cleanup. Callbacks and references into the module must cease to be usable when
-it unloads. The hot reload mechanism and state transfer remain future work.
+The Host owns the planned lifecycle of the library and module instance.
+
+1. **Discover and validate.** Resolve `bin/game.dll` on Windows or
+   `bin/game.so` on Linux beneath the caller's application root. Open the
+   library by absolute path and negotiate the ABI before initialization.
+   Report missing files, symbols, and incompatible versions as startup
+   errors. The Game Module is trusted native code. Opening the library can
+   execute its initializers before ABI negotiation.
+2. **Initialize.** Once Runtime services are ready, initialize one module
+   instance. The module keeps ownership of its state and gives the Host an
+   opaque instance token. On failure, the module drops its partial state
+   and the Host rolls back the instance's Runtime acquisitions.
+3. **Run frames.** The Host processes platform events and calls the module
+   once per scheduled gameplay frame with a frame index, monotonic elapsed
+   time since initialization, and time since the previous frame call. The
+   first frame's delta is zero. The Host then drives Runtime rendering when
+   presentation is available. The Host controls scheduling and the module
+   decides what happens in the game. Fixed simulation steps and background
+   ticking are separate design decisions.
+4. **Shut down.** Stop new frame calls and drain in-flight work. Call
+   shutdown once for a live instance while its library and the Runtime are
+   available. After a frame failure, call shutdown only if the result
+   certifies that the instance is safe to destroy. Shutdown consumes the
+   token and reports whether the module completed cleanup. The Host revokes
+   service access, invalidates the instance's handles, and releases its
+   acquisitions once module cleanup is established. When releasing a module's
+   claim on a shared asset, the Runtime remains responsible for the cached
+   value and its other consumers.
+5. **Unload.** Close the library once all calls have finished and callers
+   have removed every callback, reference, and object that needs module code
+   for cleanup. If the Host cannot establish that these conditions hold,
+   keep the library and state it can still reach alive until process exit.
+
+This lifecycle must support future hot reload and dynamic integration with
+standalone tools such as the Map Editor. A future reload negotiates a fresh
+ABI and uses a distinct instance identity. Module replacement, rollback,
+state transfer, and editor registration across the boundary require separate
+designs.
+
+## Pulsar CLI and application layout
+
+### Application layout
+
+Development and deployment use the same tree. Each platform has one
+Launcher and one deployed Game Module.
+
+```text
+application/
+    launcher[.exe]
+    bin/
+        game.dll or game.so
+    content/
+```
+
+The staged filenames are part of the application layout. For example, Cargo
+currently builds the triangle example's `game` target as `libgame.so` on
+Linux. The CLI will copy a Linux Game Module artifact to `bin/game.so` and a
+Windows module artifact to `bin/game.dll`. The standard Launcher derives
+the application root from its own executable directory and passes it to the
+native Host API. Applications using the native Host API can prepare the tree
+independently and supply their own resolved root. CLI use is optional.
+
+### Standard developer workflow
+
+The planned `pulsar-cli` package provides a `cargo-pulsar` executable. Cargo
+invokes it as `cargo pulsar`. The standard project declares a `launcher`
+binary target and a `game` `cdylib` target in one application package, with
+loose assets in `content/` beside its manifest. This workflow requires only
+ordinary Cargo target declarations, with no custom build scripts, mandatory
+environment variables, project-specific Cargo configuration, or manual
+artifact copying.
+[Cargo external subcommands](https://doc.rust-lang.org/cargo/reference/external-tools.html#custom-subcommands)
+
+| Command | Behavior |
+| --- | --- |
+| `cargo pulsar run` | Build and stage the development application, run its Launcher, and propagate the exit status. |
+| `cargo pulsar build` | Build and stage the development application and print its application root. |
+| `cargo pulsar build --release` | Build with Cargo's release profile, stage a deployment tree, and print its application root. |
+
+The CLI uses versioned `cargo metadata` output to find the application
+package and its targets. It selects the package containing the invocation
+directory, or the sole eligible package at a virtual workspace root. If
+several packages are eligible at the virtual root, it reports the candidates.
+Cargo builds both targets. The CLI reads `compiler-artifact` messages for
+the selected package and targets, using the executable path for the Launcher
+and the platform dynamic library filename for the Game Module. It reports
+missing or ambiguous artifacts and reports the staged path only after a
+successful build and copy.
+[Cargo metadata](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html) ·
+[Cargo JSON messages](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages)
+
+Each invocation stages the pair of binaries and a copy of the loose content
+in a fresh tree beneath Cargo's target directory. This avoids overwriting a
+running application and leaves a complete tree for the caller at the
+reported path. It also incurs the time and space costs of copying content.
+The CLI prepares the tree. The Host discovers the module and the Runtime
+mounts the content from the application root supplied by the Launcher.
+
+### Implementation sequence
+
+1. Record the architecture and migrate the engine packages to the
+   product-oriented workspace layout.
+2. Define the Game Module ABI, then implement the minimal SDK adapter and
+   Host lifecycle against one small Game Module.
+3. Implement the CLI after the Launcher and module can start from a manually
+   prepared application tree.
 
 ## Game content and the Virtual File System
 
@@ -414,9 +560,11 @@ across the module boundary remains an open question.
 Evaluate the following choices under the [project approval workflow](../../AGENTS.md)
 before implementation.
 
-- **Module boundary** — Review concrete C ABI and Rust SDK designs.
-  Specify how the Host and module validate versions, exchange data, and
-  release resources across the boundary.
+- **Module boundary** — Review the Host and SDK adapters and the SDK types.
+  Define any worker-thread, retained callback, or reload contracts when
+  their operations are proposed.
+- **CLI workflow** — Review the staging path and retention policy. Define
+  target selection for split-package layouts when that workflow is needed.
 - **Map editor integration** — Choose how the standalone editor discovers
   registrations and requests construction. Check that the design preserves
   scene ownership and permits safe module teardown.
