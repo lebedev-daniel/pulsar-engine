@@ -1,4 +1,7 @@
+use std::env;
 use std::error::Error;
+use std::io;
+use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
 
 use engine_runtime::EngineRuntime;
@@ -11,10 +14,15 @@ use winit::window::{Window, WindowId};
 type HostError = Box<dyn Error + Send + Sync>;
 
 fn main() -> Result<(), HostError> {
+    let application_root = resolve_application_root()?;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
-    let mut host = EngineHost::default();
+    let mut host = EngineHost {
+        application_root,
+        application: None,
+        error: None,
+    };
     event_loop.run_app(&mut host)?;
 
     if let Some(error) = host.error {
@@ -24,8 +32,40 @@ fn main() -> Result<(), HostError> {
     Ok(())
 }
 
-#[derive(Default)]
+fn resolve_application_root() -> io::Result<PathBuf> {
+    let Some(value) = env::var_os("PULSAR_APP_ROOT") else {
+        return env::current_exe()?
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| io::Error::other("Could not determine the executable directory"));
+    };
+
+    if value.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PULSAR_APP_ROOT must not be empty",
+        ));
+    }
+
+    let application_root = path::absolute(&value)?;
+    let metadata = application_root.metadata().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Could not access PULSAR_APP_ROOT at {application_root:?}: {error}"),
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("PULSAR_APP_ROOT at {application_root:?} must be a directory"),
+        ));
+    }
+
+    Ok(application_root)
+}
+
 struct EngineHost {
+    application_root: PathBuf,
     application: Option<RunningApplication>,
     error: Option<HostError>,
 }
@@ -37,15 +77,18 @@ struct RunningApplication {
 }
 
 impl RunningApplication {
-    fn start(event_loop: &ActiveEventLoop) -> Result<Self, HostError> {
+    fn start(event_loop: &ActiveEventLoop, application_root: &Path) -> Result<Self, HostError> {
         let attributes = Window::default_attributes()
             .with_title("Pulsar Engine")
             .with_inner_size(LogicalSize::new(1280, 720))
             .with_resizable(true);
 
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let mut runtime =
-            EngineRuntime::new(Arc::clone(&window), event_loop.owned_display_handle())?;
+        let mut runtime = EngineRuntime::new(
+            Arc::clone(&window),
+            event_loop.owned_display_handle(),
+            application_root,
+        )?;
         let size = window.inner_size();
         runtime.resize(size.width, size.height);
         window.request_redraw();
@@ -64,7 +107,7 @@ impl ApplicationHandler for EngineHost {
             return;
         }
 
-        match RunningApplication::start(event_loop) {
+        match RunningApplication::start(event_loop, &self.application_root) {
             Ok(application) => self.application = Some(application),
             Err(error) => {
                 self.error = Some(error);

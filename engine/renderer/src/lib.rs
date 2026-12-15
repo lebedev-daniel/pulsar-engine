@@ -28,29 +28,35 @@ pub struct Renderer {
     instance: wgpu::Instance,
     // Keep a provider for recreation after the previous surface is dropped.
     window: Arc<dyn HasWindowHandle + Send + Sync>,
+    triangle_source: String,
     size: (u32, u32),
     configured_size: Option<(u32, u32)>,
 }
 
 impl Renderer {
+    /// Loads the triangle shader by logical path and retains its WGSL for device recovery.
+    ///
     /// The display must be the same connection that created the window.
     pub fn new(
         window: Arc<impl HasWindowHandle + Send + Sync + 'static>,
         display: impl HasDisplayHandle + Debug + Send + Sync + 'static,
+        load_shader: impl FnOnce(&str) -> Result<String, RenderError>,
     ) -> Result<Self, RenderError> {
+        let triangle_source = load_shader("shaders/triangle.wgsl")?;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
             Box::new(display),
         ));
         let surface = instance.create_surface(wgpu::SurfaceTarget::from_window_without_display(
             Arc::clone(&window),
         ))?;
-        let gpu = Gpu::new(&instance, &surface)?;
+        let gpu = Gpu::new(&instance, &surface, &triangle_source)?;
 
         Ok(Self {
             surface: Some(surface),
             gpu,
             instance,
             window,
+            triangle_source,
             size: (0, 0),
             configured_size: None,
         })
@@ -99,7 +105,7 @@ impl Renderer {
                 .as_ref()
                 .ok_or("Rendering surface is unavailable")?;
             if device_lost.is_some() || !self.gpu.adapter.is_surface_supported(surface) {
-                self.gpu = Gpu::new(&self.instance, surface)?;
+                self.gpu = Gpu::new(&self.instance, surface, &self.triangle_source)?;
                 self.configured_size = None;
             }
         }
@@ -212,7 +218,11 @@ struct Gpu {
 }
 
 impl Gpu {
-    fn new(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>) -> Result<Self, RenderError> {
+    fn new(
+        instance: &wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+        triangle_source: &str,
+    ) -> Result<Self, RenderError> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(surface),
             ..Default::default()
@@ -235,7 +245,7 @@ impl Gpu {
         }));
 
         let mut geometry = GeometryStore::new(&device)?;
-        let triangle = Triangle::new(&device, &queue, &mut geometry)?;
+        let triangle = Triangle::new(&device, &queue, &mut geometry, triangle_source)?;
         Ok(Self {
             triangle,
             geometry,

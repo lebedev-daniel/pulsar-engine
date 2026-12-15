@@ -25,12 +25,13 @@ impl Triangle {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         geometry: &mut GeometryStore,
+        shader_source: &str,
     ) -> Result<Self, RenderError> {
         let mesh = geometry.allocate_and_upload(device, queue, &VERTICES, &INDICES)?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Triangle shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("triangle.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
 
         Ok(Self {

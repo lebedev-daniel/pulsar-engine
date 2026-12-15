@@ -5,11 +5,13 @@ pub mod vfs;
 
 use std::error::Error;
 use std::fmt::Debug;
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use engine_renderer::{HasDisplayHandle, HasWindowHandle, Renderer};
 
-use crate::resources::ResourceManager;
+use crate::resources::{ResourceManager, ShaderSource};
 use crate::vfs::Vfs;
 
 type RuntimeError = Box<dyn Error + Send + Sync>;
@@ -21,13 +23,35 @@ pub struct EngineRuntime {
 }
 
 impl EngineRuntime {
+    /// Mounts `content/` under `application_root` before initializing the Renderer.
     pub fn new(
         window: Arc<impl HasWindowHandle + Send + Sync + 'static>,
         display: impl HasDisplayHandle + Debug + Send + Sync + 'static,
+        application_root: &Path,
     ) -> Result<Self, RuntimeError> {
+        let content_root = application_root.join("content");
+        let mut resources = ResourceManager::new();
+        resources
+            .vfs_mut()
+            .mount_directory(&content_root)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("Could not mount content directory {content_root:?}: {error}"),
+                )
+            })?;
+
+        let renderer = Renderer::new(window, display, |path| {
+            let handle = resources.load::<ShaderSource>(path)?;
+            let source = resources
+                .get(handle)
+                .ok_or_else(|| format!("Loaded shader {path:?} is unavailable"))?;
+            Ok(source.as_str().to_owned())
+        })?;
+
         Ok(Self {
-            renderer: Renderer::new(window, display)?,
-            resources: ResourceManager::new(),
+            resources,
+            renderer,
         })
     }
 

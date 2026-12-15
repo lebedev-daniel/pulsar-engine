@@ -244,9 +244,11 @@ responsibilities of each technology.
 
 The current renderer clears the window surface to a constant color, draws a
 colored triangle from a vertex buffer in a single forward pass, and presents
-the frame on demand. The renderer owns the embedded WGSL shader and the GPU
-resources. It reuses the graphics pipeline while the device and surface format
-stay the same.
+the frame on demand. The Runtime mounts `content/` under the application root
+and loads `shaders/triangle.wgsl` as a `ShaderSource` through the resource
+manager when the Renderer requests it. The Renderer owns the GPU resources and
+retains the validated WGSL text for device recovery. It reuses the graphics
+pipeline while the device and surface format stay the same.
 
 A size change invalidates the surface configuration. Zero-sized and occluded
 windows skip drawing. Rendering reconfigures an outdated surface and recreates
