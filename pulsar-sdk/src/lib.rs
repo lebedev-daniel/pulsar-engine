@@ -25,14 +25,15 @@ pub use gameplay::{
     TickGameRules, Transform, Vec3, World,
 };
 pub use pulsar_sdk_macros::{Entity, GameRules};
-pub use services::{DiagnosticLevel, ServiceError, Services};
+pub use services::{DiagnosticLevel, MeshError, MeshHandle, ServiceError, Services};
 
 /// Types and derives used by Game Module gameplay code.
 pub mod prelude {
     pub use crate::{
         CommandError, DiagnosticLevel, Entity, EntityBehavior, EntityId, EntityTypeId, GameRules,
-        GameRulesBehavior, GameRulesTypeId, InitContext, InitError, MapEntityId, MapId, Quat,
-        ServiceError, Services, TickContext, TickEntity, TickGameRules, Transform, Vec3, World,
+        GameRulesBehavior, GameRulesTypeId, InitContext, InitError, MapEntityId, MapId, MeshError,
+        MeshHandle, Quat, ServiceError, Services, TickContext, TickEntity, TickGameRules,
+        Transform, Vec3, World,
     };
 }
 

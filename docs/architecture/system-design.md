@@ -94,7 +94,7 @@ the Runtime directly.
 | `pulsar-host` | `pulsar-engine/host` | Owns the window and event loop, manages the Runtime and Game Module lifecycle, and adapts ABI 1.2 mesh services to the Runtime. |
 | `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resource loading, mesh claims, frame execution, and shutdown. |
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns graphics device and surface state, mesh data, and GPU geometry. Accepts mesh draws and records, submits, and presents frames. |
-| `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0 and 1.1, including session ownership and scoped diagnostic reporting. |
+| `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0 through 1.2, including session ownership and scoped diagnostic and mesh services. |
 | `pulsar-cli` | `pulsar-cli/` | Builds, stages, and launches applications as a Cargo subcommand. |
 | `triangle-example` | `examples/triangle` | Contains the `launcher` binary and a minimal SDK Game Module. |
 
@@ -115,8 +115,9 @@ executable directory to the Host as the application root. The Game Module
 links the SDK and exports the ABI entry point from a separate `game` `cdylib`
 target. The module starts with an empty World and default GameRules. The
 rules create a `Spinner` entity on the first step, and the entity reports its
-initialization and first tick. The Renderer draws the triangle through the
-Runtime. See the [build and staging instructions](../../README.md#getting-started).
+initialization and first tick. The example currently submits no draws under
+ABI 1.2, so the Renderer clears the surface. See the
+[build and staging instructions](../../README.md#getting-started).
 
 The Host creates and keeps an `Arc<Window>` for platform events and redraws.
 It supplies the Runtime with an owned display handle and a shared
@@ -195,7 +196,8 @@ ABI 1.2 groups `load_mesh`, `release_mesh`, and `submit_draw` under one
 Host capability. The Host advertises the capability and supplies the full
 services extension when the module negotiates ABI 1.2. For ABI 1.0 and 1.1
 it supplies only the diagnostic prefix with the mesh capability clear.
-The SDK currently negotiates up to ABI 1.1. SDK mesh services are planned.
+The SDK validates all three mesh slots when ABI 1.2 and the capability are
+present. Without the capability, mesh calls return `MeshError::Unavailable`.
 
 The mesh contract allows loading and releasing during initialization and
 frame execution, and draw submission during frame execution. Each
@@ -242,15 +244,15 @@ module session, receives Host frame timing, and consumes the token at
 shutdown. A Game Module declares `pulsar_sdk::export_game_module!()` once
 in its `cdylib` crate root. The declaration defines the ABI export in that
 library. The SDK lends `Services` only for the active lifecycle call and
-translates synchronous diagnostic results into Rust errors. Catalog
+translates synchronous diagnostic and mesh results into Rust errors. Catalog
 discovery reads the linked registrations before initialization or after
 certified shutdown.
 
 The SDK provides the module-side registry, World construction, entity
 storage, and lifecycle dispatch for entities and default GameRules. The
 Game Module defines the concrete game types. The Host validates and calls
-the ABI, and the Runtime owns engine subsystem state. Typed engine resource
-handles and the standalone Map Editor are planned.
+the ABI, and the Runtime owns engine subsystem state. The standalone Map
+Editor is planned.
 See [Gameplay World](#gameplay-world) and
 [Map Editor discovery](#map-editor-discovery).
 
@@ -681,8 +683,13 @@ impl TickEntity for Door {
 `transform_mut` for the current entity, and `services`. `TickContext`
 exposes `entity_id`, `tick_index`, `delta`, `world`, `world_mut`, and
 `services`. In GameRules callbacks, `entity_id` and `InitContext::transform_mut`
-return `None`. The initial service operation is `Services::report`, which
-borrows diagnostic text and translates ABI results into `ServiceError`.
+return `None`. `Services::report` borrows diagnostic text and translates ABI
+results into `ServiceError`. `Services::load_mesh` and `Services::release_mesh`
+manage a mesh claim during initialization or frame execution. Gameplay code
+can copy a `MeshHandle` to refer to the same claim. During a frame,
+`Services::draw_mesh` submits the handle with a `Transform`. The SDK normalizes
+the rotation and converts scale, rotation, and translation to a finite
+column-major model matrix. Mesh calls return `MeshError` on failure.
 `InitError::new` takes a message and owns it.
 
 The tick context exposes three structural operations.
@@ -735,12 +742,13 @@ and retains the library and state under the ABI rules.
 
 ### Gameplay implementation sequence
 
-The SDK implements ABI major 1 negotiation, scoped diagnostics, token
-ownership, and cleanup. It includes World storage, typed borrows, entity
-scheduling, and entity registration with property descriptors and map-record
-construction adapters. It initializes and runs the registered default
-GameRules on ABI 1.0 and 1.1. ABI 1.1 adds catalog discovery for entity and
-GameRules registrations. The Host loads the module and drives its lifecycle.
+The SDK implements ABI major 1 negotiation, scoped diagnostics and mesh
+services, token ownership, and cleanup. It includes World storage, typed
+borrows, entity scheduling, and entity registration with property descriptors
+and map-record construction adapters. It initializes and runs the registered
+default GameRules on ABI 1.0 through 1.2. ABI 1.1 adds catalog discovery for
+entity and GameRules registrations. ABI 1.2 adds mesh services. The Host
+loads the module and drives its lifecycle.
 Startup content operations and the standalone Map Editor are separate
 implementation steps.
 
@@ -787,8 +795,8 @@ use this draw-slice interface.
 The view and projection are currently identity matrices, so the model matrix
 maps mesh positions directly to clip space. Once the example submits the
 Spinner's Y rotation, the triangle will appear to squash horizontally. Its
-transformed depth must also stay in the clip volume. SDK mesh services
-and a camera-based view remain planned.
+transformed depth must also stay in the clip volume. A camera-based view
+remains planned.
 
 A size change invalidates the surface configuration. Zero-sized and occluded
 windows skip drawing. Rendering reconfigures an outdated surface and recreates
@@ -889,7 +897,7 @@ records before publishing a World. The editor writes authored values when
 it places a record so a later change to a type's default leaves existing
 placements intact.
 
-ABI 1.1 exposes `describe_gameplay` through an optional module-table entry.
+Starting with ABI 1.1, `describe_gameplay` is an optional module-table entry.
 The consumer queries the required size and fills a caller-owned buffer with
 exactly that many UTF-8 bytes. The SDK publishes full payloads after registry
 validation and serialization succeed. Insufficient capacity leaves the
@@ -897,7 +905,7 @@ buffer untouched and reports the required size. Errors can report UTF-8
 diagnostics in separate caller-owned storage. Sizes count bytes with no NUL
 terminator. See the [API contract](../../pulsar-engine/api/src/lib.rs) for
 buffer shapes, output postconditions, and cleanup. An ABI 1.0 negotiation
-or a 1.1 table with the capability clear means discovery is unavailable.
+or a later table with the capability clear means discovery is unavailable.
 
 The JSON schema is versioned independently of the ABI and map format.
 Schema 1 has a top-level `schema_version` of `1`, `entities` and `game_rules`

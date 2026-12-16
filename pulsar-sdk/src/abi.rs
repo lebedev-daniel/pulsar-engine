@@ -4,26 +4,32 @@ use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 
 use pulsar_api::{
-    ABI_MAJOR, AbiVersion, BUFFER_TOO_SMALL, CAPABILITY_DESCRIBE_GAMEPLAY, CLEANUP_INCOMPLETE,
-    CatalogDiagnosticBuffer, EngineServices, FAILED, FrameInfo, GameModuleApi, GameModuleApiV1_1,
-    GameModuleDescriptor, INCOMPATIBLE_ABI, INVALID_ARGUMENT, OK, PANICKED, ReportDiagnosticFn,
-    Status, TableHeader,
+    ABI_MAJOR, AbiVersion, BUFFER_TOO_SMALL, CAPABILITY_DESCRIBE_GAMEPLAY,
+    CAPABILITY_MESH_SERVICES, CLEANUP_INCOMPLETE, CatalogDiagnosticBuffer, EngineServices,
+    EngineServicesV1_2, FAILED, FrameInfo, GameModuleApi, GameModuleApiV1_1, GameModuleDescriptor,
+    INCOMPATIBLE_ABI, INVALID_ARGUMENT, OK, PANICKED, ReportDiagnosticFn, Status, TableHeader,
 };
 
 use crate::catalog::{self, MAX_BUFFER_SIZE};
-use crate::services::Services;
+use crate::services::{MeshCallbacks, Services};
 use crate::session::ModuleSession;
 
 const CATALOG_MINOR: u32 = 1;
+const MESH_SERVICES_MINOR: u32 = 2;
 
 static LIFECYCLE_V1_0: GameModuleApi = lifecycle::<0>(size_of::<GameModuleApi>() as u32, 0);
-static LIFECYCLE_V1_1: GameModuleApiV1_1 = GameModuleApiV1_1 {
-    v1_0: lifecycle::<CATALOG_MINOR>(
-        size_of::<GameModuleApiV1_1>() as u32,
-        CAPABILITY_DESCRIBE_GAMEPLAY,
-    ),
-    describe_gameplay: Some(describe_gameplay),
-};
+static LIFECYCLE_V1_1: GameModuleApiV1_1 = catalog_lifecycle::<CATALOG_MINOR>();
+static LIFECYCLE_V1_2: GameModuleApiV1_1 = catalog_lifecycle::<MESH_SERVICES_MINOR>();
+
+const fn catalog_lifecycle<const MINOR: u32>() -> GameModuleApiV1_1 {
+    GameModuleApiV1_1 {
+        v1_0: lifecycle::<MINOR>(
+            size_of::<GameModuleApiV1_1>() as u32,
+            CAPABILITY_DESCRIBE_GAMEPLAY,
+        ),
+        describe_gameplay: Some(describe_gameplay),
+    }
+}
 
 const fn lifecycle<const MINOR: u32>(byte_size: u32, capabilities: u32) -> GameModuleApi {
     GameModuleApi {
@@ -62,8 +68,10 @@ pub unsafe fn discover_v1(
             return Err(INVALID_ARGUMENT);
         }
         let supported = min_minor..=max_minor;
-        let (minor, lifecycle) = if supported.contains(&CATALOG_MINOR) {
-            // Cast from the full allocation so optional slot reads retain its provenance.
+        // Cast from the full allocations so optional slot reads retain provenance.
+        let (minor, lifecycle) = if supported.contains(&MESH_SERVICES_MINOR) {
+            (MESH_SERVICES_MINOR, (&raw const LIFECYCLE_V1_2).cast())
+        } else if supported.contains(&CATALOG_MINOR) {
             (CATALOG_MINOR, (&raw const LIFECYCLE_V1_1).cast())
         } else if supported.contains(&0) {
             (0, &raw const LIFECYCLE_V1_0)
@@ -325,31 +333,73 @@ unsafe fn with_services<const MINOR: u32, R>(
     // covers only that header, whose alignment was checked above.
     let header = unsafe { &*header };
     let byte_size = header.byte_size as usize;
-    let slot_offset = offset_of!(EngineServices, report_diagnostic);
-    let slot_end = slot_offset + size_of::<Option<ReportDiagnosticFn>>();
     if header.version.major != ABI_MAJOR
         || header.version.minor != MINOR
         || byte_size < size_of::<EngineServices>()
-        || byte_size < slot_end
     {
         return Err(ServiceArgumentsError::Incompatible);
     }
 
-    // SAFETY: The advertised allocation covers the full required prefix and
-    // callback field. The pointer retains the original table's provenance.
-    let slot =
-        unsafe { services.cast::<u8>().add(slot_offset) }.cast::<Option<ReportDiagnosticFn>>();
+    // SAFETY: The Host guarantees the advertised bytes, and the offset and
+    // type identify the required diagnostic callback field.
+    let report = unsafe {
+        read_service_slot::<ReportDiagnosticFn>(
+            services,
+            byte_size,
+            offset_of!(EngineServices, report_diagnostic),
+        )
+    }?;
+    let mesh =
+        if MINOR >= MESH_SERVICES_MINOR && header.capabilities & CAPABILITY_MESH_SERVICES != 0 {
+            // SAFETY: The Host advertises all three mesh fields for this minor.
+            // Each read checks the advertised bounds, alignment, and pointer.
+            Some(unsafe {
+                MeshCallbacks {
+                    load_mesh: read_service_slot(
+                        services,
+                        byte_size,
+                        offset_of!(EngineServicesV1_2, load_mesh),
+                    )?,
+                    release_mesh: read_service_slot(
+                        services,
+                        byte_size,
+                        offset_of!(EngineServicesV1_2, release_mesh),
+                    )?,
+                    submit_draw: read_service_slot(
+                        services,
+                        byte_size,
+                        offset_of!(EngineServicesV1_2, submit_draw),
+                    )?,
+                }
+            })
+        } else {
+            None
+        };
+    // SAFETY: The validated callbacks and context are lent by the Host. The
+    // higher-ranked closure keeps the lifetime local to this invocation.
+    let services = unsafe { Services::new(context, report, mesh) };
+    Ok(use_services(services))
+}
+
+/// # Safety
+/// The table covers at least `byte_size` readable bytes. When in bounds and
+/// aligned, `offset` identifies an initialized ABI field of type `Option<F>`.
+unsafe fn read_service_slot<F: Copy>(
+    table: *const EngineServices,
+    byte_size: usize,
+    offset: usize,
+) -> Result<F, ServiceArgumentsError> {
+    if offset + size_of::<Option<F>>() > byte_size {
+        return Err(ServiceArgumentsError::Incompatible);
+    }
+    // SAFETY: The field fits in the advertised allocation. Use the original
+    // pointer so the appended slots retain its provenance.
+    let slot = unsafe { table.cast::<u8>().add(offset) }.cast::<Option<F>>();
     if !slot.is_aligned() {
         return Err(ServiceArgumentsError::Incompatible);
     }
-
-    // SAFETY: The validated slot is in bounds and aligned. The Host provides
-    // the slot with the ABI's nullable function pointer type.
-    let report = unsafe { slot.read() }.ok_or(ServiceArgumentsError::Incompatible)?;
-    // SAFETY: The validated callback and context are lent by the Host. The
-    // higher-ranked closure keeps the lifetime local to this invocation.
-    let services = unsafe { Services::new(context, report) };
-    Ok(use_services(services))
+    // SAFETY: The slot is in bounds and aligned with the declared ABI type.
+    unsafe { slot.read() }.ok_or(ServiceArgumentsError::Incompatible)
 }
 
 fn contain_unwind<T>(
