@@ -91,7 +91,7 @@ the Runtime directly.
 | Package | Directory | Responsibility |
 | --- | --- | --- |
 | `pulsar-api` | `pulsar-engine/api` | Defines the versioned C ABI between the Engine Host and a Game Module. |
-| `pulsar-host` | `pulsar-engine/host` | Library that owns the window and event loop and manages the Runtime and Game Module lifecycle. |
+| `pulsar-host` | `pulsar-engine/host` | Owns the window and event loop, manages the Runtime and Game Module lifecycle, and adapts ABI 1.2 mesh services to the Runtime. |
 | `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resource loading, mesh claims, frame execution, and shutdown. |
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns graphics device and surface state, mesh data, and GPU geometry. Accepts mesh draws and records, submits, and presents frames. |
 | `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0 and 1.1, including session ownership and scoped diagnostic reporting. |
@@ -192,20 +192,23 @@ before calling an optional entry. Incompatible revisions require a new major
 version and entry point.
 
 ABI 1.2 groups `load_mesh`, `release_mesh`, and `submit_draw` under one
-Host capability. The full ABI 1.0 services prefix precedes these slots.
-When the capability is clear, the prefix is sufficient. ABI 1.0 and 1.1
-use the prefix with the mesh capability clear. The current Host advertises
-no mesh capability, and the SDK currently negotiates up to ABI 1.1. Host
-and SDK mesh service integration is planned.
+Host capability. The Host advertises the capability and supplies the full
+services extension when the module negotiates ABI 1.2. For ABI 1.0 and 1.1
+it supplies only the diagnostic prefix with the mesh capability clear.
+The SDK currently negotiates up to ABI 1.1. SDK mesh services are planned.
 
 The mesh contract allows loading and releasing during initialization and
 frame execution, and draw submission during frame execution. Each
 successful load produces a separate claim for its instance. The handle
 carries a kind, instance identity, slot, and generation. The Host
 validates those fields on release and submission. A draw carries a handle
-and a column-major model matrix by value. The Host keeps meshes for
-accepted draws alive until the frame data is consumed or discarded,
-including draws whose claims were released later in the same frame.
+and a finite column-major model matrix by value. The Host clears its draw
+buffer before each frame call, copies accepted draws in submission order,
+and passes the buffer to the Runtime after a successful frame call. Release
+invalidates the module's handle immediately. The Host defers the Runtime
+release until successful initialization returns, the Runtime finishes the
+frame, or certified cleanup discards the frame data. On unverified cleanup
+the Host revokes service access and retains its claims and draw data.
 
 Each side keeps its function table valid for the duration of the module
 session, including shutdown. The module borrows the Host services and context
@@ -775,16 +778,17 @@ The Runtime mounts `content/` under the application root and loads
 `shaders/triangle.wgsl` as a `ShaderSource` through the resource manager when
 the Renderer requests it. The Renderer retains the validated WGSL text for
 device recovery. It reuses the graphics pipeline while the device and surface
-format stay the same. The existing Runtime frame call draws the built-in
-triangle with an identity model matrix using the Renderer mesh interface.
-Native Runtime callers can submit their own draw slice using
-`EngineRuntime::render_frame_with_draws`.
+format stay the same. For ABI 1.0 and 1.1 modules, the Host uses the Runtime
+frame call that draws the built-in triangle with an identity model matrix.
+For ABI 1.2 modules, the Host passes the module's draw slice to
+`EngineRuntime::render_frame_with_draws`. Native Runtime callers can also
+use this draw-slice interface.
 
 The view and projection are currently identity matrices, so the model matrix
 maps mesh positions directly to clip space. Once the example submits the
 Spinner's Y rotation, the triangle will appear to squash horizontally. Its
-transformed depth must also stay in the clip volume. Game Module mesh
-services and a camera-based view remain planned.
+transformed depth must also stay in the clip volume. SDK mesh services
+and a camera-based view remain planned.
 
 A size change invalidates the surface configuration. Zero-sized and occluded
 windows skip drawing. Rendering reconfigures an outdated surface and recreates

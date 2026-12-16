@@ -4,16 +4,21 @@ use std::mem::{self, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{self, Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use libloading::Library;
 use pulsar_api::{
-    self as abi, AbiVersion, DiagnosticLevel, EngineServices, FrameInfo, GameModuleApi,
-    GameModuleDescriptor, GameModuleEntryFn, InitializeFn, RunFrameFn, ShutdownFn, Status,
-    TableHeader, Utf8View,
+    self as abi, AbiVersion, DiagnosticLevel, EngineServices, EngineServicesV1_2, FrameInfo,
+    GameModuleApi, GameModuleDescriptor, GameModuleEntryFn, InitializeFn, MeshDraw, MeshHandle,
+    RunFrameFn, ShutdownFn, Status, TableHeader, Utf8View,
 };
+use pulsar_runtime::{DrawCommand, EngineRuntime, Mat4, MeshHandle as RuntimeMeshHandle};
 
 use crate::{HostError, LOG_TARGET};
+
+const MESH_SERVICES_MINOR: u32 = 2;
+static LAST_INSTANCE_ID: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct GameModule {
     path: PathBuf,
@@ -118,30 +123,28 @@ impl GameModule {
         Ok(Self {
             path,
             lifecycle,
-            services: Box::new(HostServices {
-                table: EngineServices {
-                    header: TableHeader {
-                        byte_size: size_of::<EngineServices>() as u32,
-                        version: descriptor.version,
-                        capabilities: 0,
-                    },
-                    report_diagnostic: Some(report_diagnostic),
-                },
-                active: false,
-            }),
+            services: Box::new(HostServices::new(descriptor.version)),
             instance: InstanceState::Inactive,
             _library: library,
         })
     }
 
-    pub(crate) fn initialize(&mut self) -> Result<(), HostError> {
+    pub(crate) fn initialize(&mut self, runtime: &mut EngineRuntime) -> Result<(), HostError> {
+        if self.services.supports_meshes() {
+            let previous_id = LAST_INSTANCE_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| io::Error::other("Game Module instance identities exhausted"))?;
+            self.services.owner = previous_id + 1;
+        }
         let mut token = ptr::null_mut();
         let initialize = self.lifecycle.initialize;
-        let status = self.services.call(|services, context| {
-            // SAFETY: The services are lent for this call and the token slot
-            // is aligned, exclusively writable, and initialized to null.
-            unsafe { initialize(services, context, &mut token) }
-        });
+        let status = self
+            .services
+            .call(LifecycleCall::Initialize, runtime, |services, context| {
+                // SAFETY: The services are lent for this call and the token slot
+                // is aligned, exclusively writable, and initialized to null.
+                unsafe { initialize(services, context, &mut token) }
+            });
         let initialized_at = Instant::now();
         match (status, NonNull::new(token)) {
             (abi::OK, Some(token)) => {
@@ -150,7 +153,8 @@ impl GameModule {
                     initialized_at,
                     last_frame: None,
                 });
-                let version = self.services.table.header.version;
+                self.services.release_pending(runtime);
+                let version = self.services.version;
                 log::info!(
                     target: LOG_TARGET,
                     "Initialized Game Module {} (ABI {}.{})",
@@ -161,6 +165,7 @@ impl GameModule {
                 Ok(())
             }
             (abi::INVALID_ARGUMENT | abi::INCOMPATIBLE_ABI | abi::FAILED | abi::PANICKED, None) => {
+                self.services.release_all(runtime);
                 Err(lifecycle_error(&self.path, "initialize", status, true))
             }
             _ => {
@@ -170,7 +175,7 @@ impl GameModule {
         }
     }
 
-    pub(crate) fn run_frame(&mut self) -> Result<(), HostError> {
+    pub(crate) fn run_frame(&mut self, runtime: &mut EngineRuntime) -> Result<(), HostError> {
         let InstanceState::Live(instance) = &mut self.instance else {
             return Err(io::Error::other("Game Module instance is unavailable").into());
         };
@@ -193,11 +198,14 @@ impl GameModule {
             delta_ns,
         };
         let run_frame = self.lifecycle.run_frame;
-        let status = self.services.call(|services, context| {
-            // SAFETY: The services are lent for this call. The module is
-            // loaded and receives its original live token on the main thread.
-            unsafe { run_frame(services, context, instance.token.as_ptr(), frame) }
-        });
+        self.services.draws.clear();
+        let status = self
+            .services
+            .call(LifecycleCall::Frame, runtime, |services, context| {
+                // SAFETY: The services are lent for this call. The module is
+                // loaded and receives its original live token on the main thread.
+                unsafe { run_frame(services, context, instance.token.as_ptr(), frame) }
+            });
         match status {
             abi::OK => {
                 instance.last_frame = Some((frame_index, elapsed_ns));
@@ -213,7 +221,18 @@ impl GameModule {
         }
     }
 
-    pub(crate) fn shutdown(&mut self) -> Result<(), HostError> {
+    pub(crate) fn frame_draws(&self) -> Option<&[DrawCommand]> {
+        self.services
+            .supports_meshes()
+            .then_some(self.services.draws.as_slice())
+    }
+
+    pub(crate) fn finish_frame(&mut self, runtime: &mut EngineRuntime) {
+        self.services.draws.clear();
+        self.services.release_pending(runtime);
+    }
+
+    pub(crate) fn shutdown(&mut self, runtime: &mut EngineRuntime) -> Result<(), HostError> {
         let InstanceState::Live(instance) = &self.instance else {
             return Ok(());
         };
@@ -221,14 +240,17 @@ impl GameModule {
         // Shutdown consumes the token regardless of its result.
         self.instance = InstanceState::CleanupUnverified;
         let shutdown = self.lifecycle.shutdown;
-        let status = self.services.call(|services, context| {
-            // SAFETY: Frame dispatch has stopped. The Runtime and library
-            // are alive and the original token is passed exactly once.
-            unsafe { shutdown(services, context, token.as_ptr()) }
-        });
+        let status = self
+            .services
+            .call(LifecycleCall::Shutdown, runtime, |services, context| {
+                // SAFETY: Frame dispatch has stopped. The Runtime and library
+                // are alive and the original token is passed exactly once.
+                unsafe { shutdown(services, context, token.as_ptr()) }
+            });
         let certified = matches!(status, abi::OK | abi::FAILED | abi::PANICKED);
         if certified {
             self.instance = InstanceState::Inactive;
+            self.services.release_all(runtime);
         }
         if status == abi::OK {
             Ok(())
@@ -281,24 +303,176 @@ impl Lifecycle {
     }
 }
 
+static SERVICES_V1_0: EngineServices = services_prefix(0);
+static SERVICES_V1_1: EngineServices = services_prefix(1);
+static SERVICES_V1_2: EngineServicesV1_2 = EngineServicesV1_2 {
+    v1_0: services_prefix(MESH_SERVICES_MINOR),
+    load_mesh: Some(load_mesh),
+    release_mesh: Some(release_mesh),
+    submit_draw: Some(submit_draw),
+};
+
+const fn services_prefix(minor: u32) -> EngineServices {
+    let (byte_size, capabilities) = if minor >= MESH_SERVICES_MINOR {
+        (
+            size_of::<EngineServicesV1_2>(),
+            abi::CAPABILITY_MESH_SERVICES,
+        )
+    } else {
+        (size_of::<EngineServices>(), 0)
+    };
+    EngineServices {
+        header: TableHeader {
+            byte_size: byte_size as u32,
+            version: AbiVersion {
+                major: abi::ABI_MAJOR,
+                minor,
+            },
+            capabilities,
+        },
+        report_diagnostic: Some(report_diagnostic),
+    }
+}
+
+enum LifecycleCall {
+    Initialize,
+    Frame,
+    Shutdown,
+}
+
+struct ActiveCall {
+    kind: LifecycleCall,
+    runtime: NonNull<EngineRuntime>,
+}
+
+struct MeshClaim {
+    generation: u64,
+    mesh: Option<RuntimeMeshHandle>,
+}
+
 struct HostServices {
-    table: EngineServices,
-    active: bool,
+    version: AbiVersion,
+    active_call: Option<ActiveCall>,
+    owner: u64,
+    claims: Vec<MeshClaim>,
+    free_slots: Vec<u32>,
+    draws: Vec<DrawCommand>,
+    pending_releases: Vec<RuntimeMeshHandle>,
 }
 
 impl HostServices {
+    fn new(version: AbiVersion) -> Self {
+        Self {
+            version,
+            active_call: None,
+            owner: 0,
+            claims: Vec::new(),
+            free_slots: Vec::new(),
+            draws: Vec::new(),
+            pending_releases: Vec::new(),
+        }
+    }
+
+    fn supports_meshes(&self) -> bool {
+        self.version.minor >= MESH_SERVICES_MINOR
+    }
+
     fn call(
         &mut self,
+        kind: LifecycleCall,
+        runtime: &mut EngineRuntime,
         invoke: impl FnOnce(*const EngineServices, *mut c_void) -> Status,
     ) -> Status {
-        self.active = true;
-        let context = ptr::from_mut(self);
-        // SAFETY: The table belongs to this live, boxed context. Both
-        // pointers are lent together for the synchronous lifecycle call.
-        let table = unsafe { &raw const (*context).table };
-        let status = invoke(table, context.cast());
-        self.active = false;
+        let table = match self.version.minor {
+            0 => &raw const SERVICES_V1_0,
+            1 => &raw const SERVICES_V1_1,
+            // Preserve provenance for the appended slots.
+            _ => (&raw const SERVICES_V1_2).cast(),
+        };
+        self.active_call = Some(ActiveCall {
+            kind,
+            runtime: NonNull::from(runtime),
+        });
+        let status = invoke(table, ptr::from_mut(self).cast());
+        self.active_call = None;
         status
+    }
+
+    fn load_mesh(&mut self, runtime: &mut EngineRuntime, path: &str) -> Result<MeshHandle, Status> {
+        let slot = if let Some(&slot) = self.free_slots.last() {
+            slot
+        } else {
+            let slot = u32::try_from(self.claims.len()).map_err(|_| abi::FAILED)?;
+            self.claims.try_reserve(1).map_err(|_| abi::FAILED)?;
+            slot
+        };
+        // The slot and its storage are ready before the Runtime acquires a claim.
+        let mesh = runtime.load_mesh(path).map_err(|_| abi::FAILED)?;
+        if self.free_slots.pop().is_none() {
+            self.claims.push(MeshClaim {
+                generation: 1,
+                mesh: None,
+            });
+        }
+        let claim = &mut self.claims[slot as usize];
+        claim.mesh = Some(mesh);
+        Ok(MeshHandle {
+            kind: abi::MESH_HANDLE_KIND,
+            slot,
+            owner: self.owner,
+            generation: claim.generation,
+        })
+    }
+
+    fn resolve_mesh(&self, handle: MeshHandle) -> Option<RuntimeMeshHandle> {
+        if handle.kind != abi::MESH_HANDLE_KIND || handle.owner == 0 || handle.owner != self.owner {
+            return None;
+        }
+        let claim = self.claims.get(handle.slot as usize)?;
+        if claim.generation != handle.generation {
+            return None;
+        }
+        claim.mesh
+    }
+
+    fn release_mesh(&mut self, handle: MeshHandle) -> Result<(), Status> {
+        let mesh = self.resolve_mesh(handle).ok_or(abi::INVALID_ARGUMENT)?;
+        let next_generation = handle.generation.checked_add(1);
+        self.pending_releases
+            .try_reserve(1)
+            .map_err(|_| abi::FAILED)?;
+        if next_generation.is_some() {
+            self.free_slots.try_reserve(1).map_err(|_| abi::FAILED)?;
+        }
+
+        // Invalidate the handle now and retain its Runtime claim until any
+        // accepted draws have been consumed or discarded.
+        self.pending_releases.push(mesh);
+        let claim = &mut self.claims[handle.slot as usize];
+        claim.mesh = None;
+        if let Some(generation) = next_generation {
+            claim.generation = generation;
+            self.free_slots.push(handle.slot);
+        }
+        Ok(())
+    }
+
+    fn release_pending(&mut self, runtime: &mut EngineRuntime) {
+        for mesh in self.pending_releases.drain(..) {
+            runtime.release_mesh(mesh);
+        }
+    }
+
+    fn release_all(&mut self, runtime: &mut EngineRuntime) {
+        self.owner = 0;
+        self.draws.clear();
+        self.release_pending(runtime);
+        for claim in self.claims.drain(..) {
+            if let Some(mesh) = claim.mesh {
+                runtime.release_mesh(mesh);
+            }
+        }
+        self.free_slots.clear();
     }
 }
 
@@ -311,12 +485,8 @@ unsafe extern "C" fn report_diagnostic(
     target: Utf8View,
     message: Utf8View,
 ) -> Status {
-    let context = context.cast::<HostServices>();
-    if context.is_null() || !context.is_aligned() {
-        return abi::INVALID_ARGUMENT;
-    }
     // SAFETY: The module supplies the context lent by the Host for this call.
-    if !unsafe { (*context).active } {
+    if unsafe { active_services(context) }.is_none() {
         return abi::INVALID_ARGUMENT;
     }
     let level = match level {
@@ -333,8 +503,118 @@ unsafe extern "C" fn report_diagnostic(
         return abi::INVALID_ARGUMENT;
     };
 
-    match catch_unwind(|| log::log!(target: target, level, "{message}")) {
-        Ok(()) => abi::OK,
+    contain_service_unwind(|| {
+        log::log!(target: target, level, "{message}");
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The module uses the lent context on the main thread. The path and output
+/// satisfy the readable and exclusive writable borrows in the mesh ABI.
+unsafe extern "C" fn load_mesh(
+    context: *mut c_void,
+    path: Utf8View,
+    out_mesh: *mut MeshHandle,
+) -> Status {
+    let load = |services: &mut HostServices, mut runtime: NonNull<EngineRuntime>| {
+        if out_mesh.is_null() || !out_mesh.is_aligned() {
+            return Err(abi::INVALID_ARGUMENT);
+        }
+        // SAFETY: The module supplies the readable path for this call.
+        let path = unsafe { utf8(&path) }.ok_or(abi::INVALID_ARGUMENT)?;
+        // SAFETY: The Host lends the Runtime exclusively to the active call.
+        let mesh = services.load_mesh(unsafe { runtime.as_mut() }, path)?;
+        // SAFETY: The checked output is exclusively writable and disjoint.
+        unsafe { out_mesh.write(mesh) };
+        Ok(())
+    };
+    // SAFETY: The module supplies its lent context and serializes service calls.
+    unsafe { with_mesh_services(context, load) }
+}
+
+/// # Safety
+/// The module uses the context lent for this lifecycle call on the main thread.
+unsafe extern "C" fn release_mesh(context: *mut c_void, handle: MeshHandle) -> Status {
+    // SAFETY: The module supplies its lent context and serializes service calls.
+    unsafe { with_mesh_services(context, |services, _| services.release_mesh(handle)) }
+}
+
+/// # Safety
+/// The module uses the context lent for this lifecycle call on the main thread.
+unsafe extern "C" fn submit_draw(context: *mut c_void, draw: MeshDraw) -> Status {
+    // SAFETY: The module supplies its lent context and serializes service calls.
+    unsafe {
+        with_mesh_services(context, |services, _| {
+            if !matches!(
+                services.active_call,
+                Some(ActiveCall {
+                    kind: LifecycleCall::Frame,
+                    ..
+                })
+            ) {
+                return Err(abi::INVALID_ARGUMENT);
+            }
+            let mesh = services
+                .resolve_mesh(draw.mesh)
+                .ok_or(abi::INVALID_ARGUMENT)?;
+            let model = Mat4::from_cols_array(&draw.model);
+            if !model.is_finite() {
+                return Err(abi::INVALID_ARGUMENT);
+            }
+            services.draws.try_reserve(1).map_err(|_| abi::FAILED)?;
+            services.draws.push(DrawCommand { mesh, model });
+            Ok(())
+        })
+    }
+}
+
+/// # Safety
+/// A non-null, aligned context points to the boxed Host services storage
+/// lent to this module. The caller serializes access on the main thread.
+unsafe fn active_services(context: *mut c_void) -> Option<NonNull<HostServices>> {
+    let context = NonNull::new(context.cast::<HostServices>())?;
+    if !context.is_aligned() {
+        return None;
+    }
+    // SAFETY: The checked context points to the live boxed services storage.
+    if unsafe { (*context.as_ptr()).active_call.is_none() } {
+        return None;
+    }
+    Some(context)
+}
+
+/// # Safety
+/// The context meets `active_services`'s contract. The call is synchronous
+/// and cannot reenter the module or borrow the Runtime outside this callback.
+unsafe fn with_mesh_services(
+    context: *mut c_void,
+    invoke: impl FnOnce(&mut HostServices, NonNull<EngineRuntime>) -> Result<(), Status>,
+) -> Status {
+    // SAFETY: The module supplies the context lent by the Host for this call.
+    let Some(mut context) = (unsafe { active_services(context) }) else {
+        return abi::INVALID_ARGUMENT;
+    };
+    // SAFETY: The main thread serializes service calls and the Host is
+    // waiting for the module lifecycle call to return.
+    let services = unsafe { context.as_mut() };
+    let Some(ActiveCall {
+        kind: LifecycleCall::Initialize | LifecycleCall::Frame,
+        runtime,
+    }) = services.active_call
+    else {
+        return abi::INVALID_ARGUMENT;
+    };
+    if !services.supports_meshes() {
+        return abi::INVALID_ARGUMENT;
+    }
+    contain_service_unwind(|| invoke(services, runtime))
+}
+
+fn contain_service_unwind(operation: impl FnOnce() -> Result<(), Status>) -> Status {
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(Ok(())) => abi::OK,
+        Ok(Err(status)) => status,
         Err(payload) => {
             // A custom panic payload can itself panic when dropped. Keep
             // that second payload contained at the boundary as well.

@@ -112,10 +112,15 @@ impl RunningApplication {
             return Ok(());
         }
 
-        self.module.run_frame()?;
+        self.module.run_frame(&mut self.runtime)?;
         self.runtime.resize(size.width, size.height);
-        self.runtime
-            .render_frame(|| self.window.pre_present_notify())?;
+        let before_present = || self.window.pre_present_notify();
+        let rendered = match self.module.frame_draws() {
+            Some(draws) => self.runtime.render_frame_with_draws(draws, before_present),
+            None => self.runtime.render_frame(before_present),
+        };
+        self.module.finish_frame(&mut self.runtime);
+        rendered?;
         self.window.request_redraw();
         Ok(())
     }
@@ -125,7 +130,7 @@ impl EngineHost {
     fn start_application(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
         let application = RunningApplication::new(event_loop, &self.config)?;
         let application = self.application.insert(application);
-        application.module.initialize()?;
+        application.module.initialize(&mut application.runtime)?;
         application.window.request_redraw();
         Ok(())
     }
@@ -134,7 +139,7 @@ impl EngineHost {
         let Some(mut application) = self.application.take() else {
             return;
         };
-        let shutdown = application.module.shutdown();
+        let shutdown = application.module.shutdown(&mut application.runtime);
         if application.module.cleanup_unverified() {
             // Keep the library, services backing storage, and anything in the
             // application the module may still need alive until process exit.
