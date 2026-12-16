@@ -96,7 +96,7 @@ the Runtime directly.
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns graphics device and surface state, mesh data, and GPU geometry. Accepts mesh draws and records, submits, and presents frames. |
 | `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0 through 1.2, including session ownership and scoped diagnostic and mesh services. |
 | `pulsar-cli` | `pulsar-cli/` | Builds, stages, and launches applications as a Cargo subcommand. |
-| `triangle-example` | `examples/triangle` | Contains the `launcher` binary and a minimal SDK Game Module. |
+| `triangle-example` | `examples/triangle` | Contains the Launcher and a Game Module that loads and draws a mesh through ABI 1.2. |
 
 The root workspace shares package metadata, dependency versions, a lockfile,
 and the `target/` directory. Engine library dependencies flow from
@@ -114,9 +114,8 @@ content with the Launcher and Game Module. The Launcher passes its own
 executable directory to the Host as the application root. The Game Module
 links the SDK and exports the ABI entry point from a separate `game` `cdylib`
 target. The module starts with an empty World and default GameRules. The
-rules create a `Spinner` entity on the first step, and the entity reports its
-initialization and first tick. The example currently submits no draws under
-ABI 1.2, so the Renderer clears the surface. See the
+rules create a `Spinner` entity on the first step. The entity logs the mesh
+load and submits its rotated World transform on each subsequent step. See the
 [build and staging instructions](../../README.md#getting-started).
 
 The Host creates and keeps an `Arc<Window>` for platform events and redraws.
@@ -204,13 +203,14 @@ frame execution, and draw submission during frame execution. Each
 successful load produces a separate claim for its instance. The handle
 carries a kind, instance identity, slot, and generation. The Host
 validates those fields on release and submission. A draw carries a handle
-and a finite column-major model matrix by value. The Host clears its draw
-buffer before each frame call, copies accepted draws in submission order,
-and passes the buffer to the Runtime after a successful frame call. Release
-invalidates the module's handle immediately. The Host defers the Runtime
-release until successful initialization returns, the Runtime finishes the
-frame, or certified cleanup discards the frame data. On unverified cleanup
-the Host revokes service access and retains its claims and draw data.
+and a finite column-major model matrix by value, independent of the gameplay
+World. The Host clears its draw buffer before each frame call, copies accepted
+draws in submission order, and passes the buffer to the Runtime after a
+successful frame call. Release invalidates the module's handle immediately.
+The Host defers the Runtime release until initialization succeeds, the
+Runtime finishes the frame, or certified cleanup discards the frame data.
+On unverified cleanup the Host revokes service access and retains its claims
+and draw data.
 
 Each side keeps its function table valid for the duration of the module
 session, including shutdown. The module borrows the Host services and context
@@ -244,7 +244,8 @@ module session, receives Host frame timing, and consumes the token at
 shutdown. A Game Module declares `pulsar_sdk::export_game_module!()` once
 in its `cdylib` crate root. The declaration defines the ABI export in that
 library. The SDK lends `Services` only for the active lifecycle call and
-translates synchronous diagnostic and mesh results into Rust errors. Catalog
+translates synchronous diagnostic and mesh results into Rust errors. The
+prelude exports `MeshHandle` and `MeshError` for gameplay code. Catalog
 discovery reads the linked registrations before initialization or after
 certified shutdown.
 
@@ -504,6 +505,10 @@ the path available for retry. The caller releases one claim for each
 successful load. Copying a handle adds no claim. The last release unloads
 the cached value and releases the Renderer mesh between frames.
 
+The triangle example loads `meshes/triangle.json` from the staged `content/`
+mount through `Services::load_mesh`. The Runtime resolves and decodes that
+asset through the same resource path used by native callers.
+
 ## Gameplay World
 
 Each Game Module session owns a registry and one active World at a time.
@@ -734,6 +739,12 @@ concrete game objects.
 | Commit | Apply structural commands in submission order after the step. An entity queued for removal can still resolve and tick during that step. Removal invalidates the handle at commit. A later command for a just-removed entity has no effect. Newly initialized entities can tick in the next step. An ordinary runtime creation failure drops the candidate entity and reports a diagnostic. Other queued commands can continue. |
 | Unload | Stop dispatch, dispose of pending values, invalidate World lookups, drop entities, then drop GameRules. A replacement gets a fresh World identity. Owned Rust state uses `Drop`. Any future service-dependent cleanup needs a contract while services remain available. |
 
+In the triangle example, `Spinner::init` acquires its mesh claim during the
+first frame's commit. On later steps, `Spinner::tick` rotates its World
+transform and submits the draw. The Host releases the remaining claim on
+certified shutdown. A separate render phase for gameplay remains a future
+lifecycle decision.
+
 The ABI adapter contains unwinding panics and follows the existing
 operation-specific cleanup guarantees. A frame failure permits shutdown
 only when the original token remains safe to destroy. Shutdown consumes
@@ -786,17 +797,16 @@ The Runtime mounts `content/` under the application root and loads
 `shaders/triangle.wgsl` as a `ShaderSource` through the resource manager when
 the Renderer requests it. The Renderer retains the validated WGSL text for
 device recovery. It reuses the graphics pipeline while the device and surface
-format stay the same. For ABI 1.0 and 1.1 modules, the Host uses the Runtime
-frame call that draws the built-in triangle with an identity model matrix.
-For ABI 1.2 modules, the Host passes the module's draw slice to
-`EngineRuntime::render_frame_with_draws`. Native Runtime callers can also
-use this draw-slice interface.
+format stay the same. For ABI 1.2 modules, the Host passes the module's draw
+slice to `EngineRuntime::render_frame_with_draws`. For ABI 1.0 and 1.1 modules,
+it calls `EngineRuntime::render_frame` to present a cleared surface. Native
+Runtime callers can use either frame call.
 
 The view and projection are currently identity matrices, so the model matrix
-maps mesh positions directly to clip space. Once the example submits the
-Spinner's Y rotation, the triangle will appear to squash horizontally. Its
-transformed depth must also stay in the clip volume. A camera-based view
-remains planned.
+maps mesh positions directly to clip space. The Spinner's Y rotation makes
+the triangle appear to squash horizontally. Its translation places the center
+at `z = 0.5`, and its half-width of `0.45` keeps the vertices within the clip
+depth range throughout the rotation. A camera-based view remains planned.
 
 A size change invalidates the surface configuration. Zero-sized and occluded
 windows skip drawing. Rendering reconfigures an outdated surface and recreates

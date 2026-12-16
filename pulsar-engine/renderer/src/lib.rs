@@ -28,21 +28,6 @@ const BACKGROUND: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-const TRIANGLE_VERTICES: [GeometryVertex; 3] = [
-    GeometryVertex {
-        position: [0.0, 0.65, 0.0],
-        color: [1.0, 0.25, 0.12],
-    },
-    GeometryVertex {
-        position: [-0.55, -0.5, 0.0],
-        color: [0.1, 0.85, 0.45],
-    },
-    GeometryVertex {
-        position: [0.55, -0.5, 0.0],
-        color: [0.12, 0.45, 1.0],
-    },
-];
-
 /// Owns the graphics resources for a single window.
 pub struct Renderer {
     surface: Option<wgpu::Surface<'static>>,
@@ -53,7 +38,6 @@ pub struct Renderer {
     window: Arc<dyn HasWindowHandle + Send + Sync>,
     mesh_shader_source: String,
     meshes: Meshes,
-    triangle_draw: Option<DrawCommand>,
     size: (u32, u32),
     configured_size: Option<(u32, u32)>,
 }
@@ -76,7 +60,7 @@ impl Renderer {
         ))?;
         let gpu = Gpu::new(&instance, &surface, &mesh_shader_source)?;
 
-        let mut renderer = Self {
+        Ok(Self {
             surface: Some(surface),
             gpu,
             gpu_needs_rebuild: false,
@@ -84,16 +68,9 @@ impl Renderer {
             window,
             mesh_shader_source,
             meshes: Meshes::new()?,
-            triangle_draw: None,
             size: (0, 0),
             configured_size: None,
-        };
-        let mesh = renderer.create_mesh(&TRIANGLE_VERTICES, &[0, 1, 2])?;
-        renderer.triangle_draw = Some(DrawCommand {
-            mesh,
-            model: Mat4::IDENTITY,
-        });
-        Ok(renderer)
+        })
     }
 
     /// Uploads an indexed triangle mesh and retains its geometry for device recovery.
@@ -124,10 +101,9 @@ impl Renderer {
         }
     }
 
-    /// Renders the built-in triangle and notifies the caller before presentation.
+    /// Clears the surface and notifies the caller before presentation.
     pub fn render_frame(&mut self, before_present: impl FnMut()) -> Result<(), RenderError> {
-        let draw = self.triangle_draw;
-        self.render_frame_with_draws(draw.as_slice(), before_present)
+        self.render_frame_with_draws(&[], before_present)
     }
 
     /// Clears the surface and renders the supplied draws in slice order.
