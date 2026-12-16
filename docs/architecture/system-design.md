@@ -92,8 +92,8 @@ the Runtime directly.
 | --- | --- | --- |
 | `pulsar-api` | `pulsar-engine/api` | Defines the versioned C ABI between the Engine Host and a Game Module. |
 | `pulsar-host` | `pulsar-engine/host` | Library that owns the window and event loop and manages the Runtime and Game Module lifecycle. |
-| `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resizing, frame execution, and shutdown. |
-| `pulsar-renderer` | `pulsar-engine/renderer` | Owns the graphics instance, adapter, device, queue, surface, and surface configuration. Records, submits, and presents frames. |
+| `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resource loading, mesh claims, frame execution, and shutdown. |
+| `pulsar-renderer` | `pulsar-engine/renderer` | Owns graphics device and surface state, mesh data, and GPU geometry. Accepts mesh draws and records, submits, and presents frames. |
 | `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0 and 1.1, including session ownership and scoped diagnostic reporting. |
 | `pulsar-cli` | `pulsar-cli/` | Builds, stages, and launches applications as a Cargo subcommand. |
 | `triangle-example` | `examples/triangle` | Contains the `launcher` binary and a minimal SDK Game Module. |
@@ -103,8 +103,9 @@ and the `target/` directory. Engine library dependencies flow from
 `pulsar-host` through `pulsar-runtime` to `pulsar-renderer`. The Host uses
 `winit` for the event loop and `libloading` to open the Game Module. Both the
 Host and SDK depend on `pulsar-api` for the ABI contract. Rendering uses
-`wgpu` and `raw-window-handle`. It uses `pollster` to wait for adapter and
-device requests during native initialization.
+`wgpu` and `raw-window-handle` and takes `glam` model matrices in its native
+Rust interface. It uses `pollster` to wait for adapter and device requests
+during native initialization.
 
 The `triangle-example` package is the default workspace member and the sole
 Pulsar application in the workspace. Its Cargo package metadata points to
@@ -461,6 +462,26 @@ unload releases the resource and invalidates its handles. Dropping the
 manager releases all of its resources. A new mount or file edit affects
 the next cache miss. To reread a cached asset, unload it and load it again.
 
+#### Mesh assets
+
+The Runtime loads meshes synchronously by logical asset path. The initial
+format is JSON with `schema_version` set to the integer `1`. A `vertices`
+array contains vertex records with `position` and `color`, each an array of
+three finite numbers represented as `f32`. Colors use linear RGB. An
+`indices` array contains zero-based `u32` vertex indices in triangle-list
+order. Each mesh contains at least one vertex and one complete triangle.
+The decoder checks index bounds and enforces limits of 8 MiB of JSON,
+65,536 vertices, and 196,608 indices per mesh. The byte limit applies to
+the owned buffer returned by the VFS, before JSON decoding.
+
+A successful `EngineRuntime::load_mesh` acquires one claim. Loads for the
+same exact path share a cached resource and a Renderer mesh handle.
+After the first upload the cache keeps the handle, and the Renderer keeps
+the geometry for device recovery. A read, decode, or upload failure leaves
+the path available for retry. The caller releases one claim for each
+successful load. Copying a handle adds no claim. The last release unloads
+the cached value and releases the Renderer mesh between frames.
+
 ## Gameplay World
 
 Each Game Module session owns a registry and one active World at a time.
@@ -724,18 +745,37 @@ responsibilities of each technology.
 
 ### Rendering
 
-The current Renderer clears the window surface to a constant color, draws a
-colored triangle from indexed geometry in the Paged Mega Buffer in a single
-forward pass, and presents the frame on demand. The Runtime mounts `content/`
-under the application root and loads `shaders/triangle.wgsl` as a `ShaderSource`
-through the resource manager when the Renderer requests it. The Renderer owns
-the GPU resources and retains the validated WGSL text for device recovery. It
-reuses the graphics pipeline while the device and surface format stay the same.
+The Renderer clears the window surface to a constant color, draws indexed
+triangle meshes from the Paged Mega Buffer in a single forward pass, and
+presents each frame on demand. The Renderer accepts borrowed positions,
+linear RGB colors, and mesh-local indices when creating meshes. It accepts a
+borrowed slice of draw commands for a frame. Each command refers to a mesh by
+its Renderer handle and supplies a column-major model matrix. The forward
+pass uploads the matrices together in an instance-rate vertex buffer and
+draws one instance per command.
+
+The Runtime mounts `content/` under the application root and loads
+`shaders/triangle.wgsl` as a `ShaderSource` through the resource manager when
+the Renderer requests it. The Renderer retains the validated WGSL text for
+device recovery. It reuses the graphics pipeline while the device and surface
+format stay the same. The existing Runtime frame call draws the built-in
+triangle with an identity model matrix using the Renderer mesh interface.
+Native Runtime callers can submit their own draw slice using
+`EngineRuntime::render_frame_with_draws`.
+
+The view and projection are currently identity matrices, so the model matrix
+maps mesh positions directly to clip space. Once the example submits the
+Spinner's Y rotation, the triangle will appear to squash horizontally. Its
+transformed depth must also stay in the clip volume. Game Module mesh
+services and a camera-based view remain planned.
 
 A size change invalidates the surface configuration. Zero-sized and occluded
 windows skip drawing. Rendering reconfigures an outdated surface and recreates
 a lost surface, replacing the device and its resources when the device is lost
-or its adapter cannot present to the new surface.
+or its adapter cannot present to the new surface. The Renderer retains one
+CPU copy of each live mesh and uploads those meshes to the candidate device
+before switching their allocations to the replacement. The Renderer handles
+remain valid throughout recovery.
 
 The rendering subsystem must use Forward+ Rendering as its primary pipeline.
 The initial implementation may use conventional Forward Rendering as a
@@ -764,11 +804,14 @@ design must account for GPU buffer size limits, alignment, fragmentation,
 oversized allocations, resource lifetimes, and GPU synchronization.
 
 Meshes use stable generational handles independent of their physical GPU
-memory locations. The renderer tracks page identifiers, offsets, ranges,
-and allocation sizes for each mesh. The rendering subsystem exclusively
-owns and manages GPU geometry allocations and keeps allocation details and
-`wgpu` types internal. Resource management owns loaded asset lifetimes and
-provides asset handles.
+memory locations. A Renderer handle identifies a live slot in its owning
+Renderer. The slot resolves to a private allocation handle for the current
+device. The Geometry Store tracks page identifiers, offsets, ranges, and
+allocation sizes. Callers release meshes between frame calls. Release
+invalidates the Renderer handle immediately and retires its GPU regions
+after submitted work completes. The Renderer exclusively owns and manages
+these allocations and keeps allocation details and `wgpu` types internal.
+Resource management owns loaded asset lifetimes and provides asset handles.
 
 GPU buffer pages are independent of spatial world partitions and streaming
 chunks. Multiple world regions can reuse the same geometry allocations. The

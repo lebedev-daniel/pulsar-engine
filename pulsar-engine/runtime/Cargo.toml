@@ -7,3 +7,5 @@ edition.workspace = true
 pulsar-renderer.workspace = true
 log.workspace = true
 naga.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

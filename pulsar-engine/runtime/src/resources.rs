@@ -1,5 +1,6 @@
 //! Owns loaded resources and resolves typed handles to temporary borrows.
 
+mod mesh;
 mod shader;
 
 use std::any::{Any, TypeId};
@@ -11,6 +12,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) use self::mesh::MeshResource;
 pub use self::shader::{ShaderDecodeError, ShaderSource};
 use crate::vfs::Vfs;
 
@@ -198,6 +200,10 @@ impl ResourceManager {
     /// handle from another manager.
     pub fn get<T: Resource>(&self, handle: ResourceHandle<T>) -> Option<&T> {
         self.loaded.get(&handle.id)?.value.downcast_ref()
+    }
+
+    pub(crate) fn get_mut<T: Resource>(&mut self, handle: ResourceHandle<T>) -> Option<&mut T> {
+        self.loaded.get_mut(&handle.id)?.value.downcast_mut()
     }
 
     /// Releases the resource and invalidates its handle. Returns `false` if

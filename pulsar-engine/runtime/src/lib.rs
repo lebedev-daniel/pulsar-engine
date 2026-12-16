@@ -4,15 +4,17 @@ pub mod logging;
 pub mod resources;
 pub mod vfs;
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::error::Error;
 use std::fmt::Debug;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+pub use pulsar_renderer::{DrawCommand, Mat4, MeshHandle};
 use pulsar_renderer::{HasDisplayHandle, HasWindowHandle, Renderer};
 
-use crate::resources::{ResourceManager, ShaderSource};
+use crate::resources::{MeshResource, ResourceHandle, ResourceManager, ShaderSource};
 use crate::vfs::Vfs;
 
 type RuntimeError = Box<dyn Error + Send + Sync>;
@@ -24,6 +26,12 @@ const LOG_TARGET: &str = "engine_runtime";
 pub struct EngineRuntime {
     resources: ResourceManager,
     renderer: Renderer,
+    mesh_claims: HashMap<MeshHandle, MeshClaims>,
+}
+
+struct MeshClaims {
+    resource: ResourceHandle<MeshResource>,
+    count: usize,
 }
 
 impl EngineRuntime {
@@ -57,6 +65,7 @@ impl EngineRuntime {
         Ok(Self {
             resources,
             renderer,
+            mesh_claims: HashMap::new(),
         })
     }
 
@@ -80,6 +89,72 @@ impl EngineRuntime {
         self.resources.vfs_mut()
     }
 
+    /// Loads a mesh by logical asset path and acquires one claim on it.
+    ///
+    /// Calls for the same exact path share a handle and its geometry. Match
+    /// each successful load with one release. Copying a handle adds no claim.
+    /// A read, decode, or upload failure leaves the path available for retry.
+    pub fn load_mesh(&mut self, path: &str) -> Result<MeshHandle, RuntimeError> {
+        let asset = self.resources.load::<MeshResource>(path)?;
+        let resource = self
+            .resources
+            .get_mut(asset)
+            .expect("A loaded mesh resource must resolve");
+        let (vertices, indices) = match resource {
+            MeshResource::Decoded { vertices, indices } => (vertices, indices),
+            MeshResource::Resident(mesh) => {
+                let claims = self
+                    .mesh_claims
+                    .get_mut(mesh)
+                    .ok_or("Cached mesh has no claims in this Runtime")?;
+                claims.count = claims
+                    .count
+                    .checked_add(1)
+                    .ok_or("Mesh claim count exhausted")?;
+                return Ok(*mesh);
+            }
+        };
+
+        let mesh = match self
+            .mesh_claims
+            .try_reserve(1)
+            .map_err(RuntimeError::from)
+            .and_then(|()| self.renderer.create_mesh(vertices, indices))
+        {
+            Ok(mesh) => mesh,
+            Err(error) => {
+                self.resources.unload(asset);
+                return Err(format!("Could not load mesh {path:?}: {error}").into());
+            }
+        };
+        *resource = MeshResource::Resident(mesh);
+        self.mesh_claims.insert(
+            mesh,
+            MeshClaims {
+                resource: asset,
+                count: 1,
+            },
+        );
+        Ok(mesh)
+    }
+
+    /// Releases one claim between frames and returns whether the handle was live.
+    ///
+    /// The last release unloads the cached resource and invalidates the handle.
+    pub fn release_mesh(&mut self, mesh: MeshHandle) -> bool {
+        let Entry::Occupied(mut entry) = self.mesh_claims.entry(mesh) else {
+            return false;
+        };
+        let claims = entry.get_mut();
+        claims.count -= 1;
+        if claims.count == 0 {
+            let claims = entry.remove();
+            self.resources.unload(claims.resource);
+            self.renderer.release_mesh(mesh);
+        }
+        true
+    }
+
     /// Updates the window extent in physical pixels.
     pub fn resize(&mut self, width: u32, height: u32) {
         self.renderer.resize(width, height);
@@ -88,6 +163,15 @@ impl EngineRuntime {
     /// Renders a frame and calls the host's notification immediately before presentation.
     pub fn render_frame(&mut self, before_present: impl FnMut()) -> Result<(), RuntimeError> {
         self.renderer.render_frame(before_present)
+    }
+
+    /// Renders the supplied draws and calls the notification just before presentation.
+    pub fn render_frame_with_draws(
+        &mut self,
+        draws: &[DrawCommand],
+        before_present: impl FnMut(),
+    ) -> Result<(), RuntimeError> {
+        self.renderer.render_frame_with_draws(draws, before_present)
     }
 }
 

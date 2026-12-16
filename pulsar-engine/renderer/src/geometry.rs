@@ -5,20 +5,20 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
-use crate::RenderError;
+use crate::{GeometryVertex, RenderError, gpu_operation};
 
-// Store IDs keep handles from resolving against a replacement graphics device.
+// Store IDs keep allocation handles from resolving against a different device.
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(0);
 
 const REGULAR_VERTEX_BYTES: u64 = 16 * 1024 * 1024;
 const REGULAR_INDEX_BYTES: u64 = 8 * 1024 * 1024;
 
-/// A clip-space position and a linear RGB color.
-pub(super) type GeometryVertex = [f32; 5];
+const _: () =
+    assert!(size_of::<GeometryVertex>().is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize));
 
 /// Identifies a mesh in its owning store without extending its lifetime.
 #[derive(Clone, Copy)]
-pub(super) struct MeshHandle {
+pub(super) struct AllocationHandle {
     store: u64,
     slot: usize,
     generation: u64,
@@ -82,7 +82,7 @@ impl GeometryStore {
         queue: &wgpu::Queue,
         vertices: &[GeometryVertex],
         indices: &[u32],
-    ) -> Result<MeshHandle, RenderError> {
+    ) -> Result<AllocationHandle, RenderError> {
         if vertices.is_empty() || indices.is_empty() {
             return Err("Indexed geometry requires vertices and indices".into());
         }
@@ -121,11 +121,11 @@ impl GeometryStore {
             .as_ref()
             .expect("A live mesh has a geometry page");
 
-        let uploaded = geometry_operation(device, || {
+        let uploaded = gpu_operation(device, || {
             bytes.extend(
                 vertices
-                    .as_flattened()
                     .iter()
+                    .flat_map(|vertex| vertex.position.iter().chain(&vertex.color))
                     .flat_map(|value| value.to_ne_bytes()),
             );
             queue.write_buffer(&page.vertices.buffer, allocation.vertices.start, &bytes);
@@ -141,7 +141,7 @@ impl GeometryStore {
         Ok(handle)
     }
 
-    pub(super) fn resolve(&self, handle: MeshHandle) -> Option<MeshBuffers<'_>> {
+    pub(super) fn resolve(&self, handle: AllocationHandle) -> Option<MeshBuffers<'_>> {
         let allocation = self.allocation(handle)?;
         let page = self.pages[allocation.page].as_ref()?;
         Some(MeshBuffers {
@@ -154,7 +154,7 @@ impl GeometryStore {
 
     /// Invalidates the handle and queues its regions for reclamation.
     /// Returns whether the handle identified a live mesh in this store.
-    pub(super) fn release(&mut self, queue: &wgpu::Queue, handle: MeshHandle) -> bool {
+    pub(super) fn release(&mut self, queue: &wgpu::Queue, handle: AllocationHandle) -> bool {
         if self.allocation(handle).is_none() {
             return false;
         }
@@ -225,8 +225,7 @@ impl GeometryStore {
         }
 
         let page_sizes = if dedicated { sizes } else { self.regular_sizes };
-        let mut page =
-            geometry_operation(device, || GeometryPage::new(device, page_sizes, dedicated))?;
+        let mut page = gpu_operation(device, || GeometryPage::new(device, page_sizes, dedicated))?;
         let id = self
             .pages
             .iter()
@@ -243,7 +242,7 @@ impl GeometryStore {
         Ok(allocation)
     }
 
-    fn allocation(&self, handle: MeshHandle) -> Option<&MeshAllocation> {
+    fn allocation(&self, handle: AllocationHandle) -> Option<&MeshAllocation> {
         if handle.store != self.id {
             return None;
         }
@@ -254,7 +253,7 @@ impl GeometryStore {
         slot.allocation.as_ref()
     }
 
-    fn insert(&mut self, allocation: MeshAllocation) -> MeshHandle {
+    fn insert(&mut self, allocation: MeshAllocation) -> AllocationHandle {
         let slot = if let Some(slot) = self.free_slots.pop() {
             self.slots[slot].allocation = Some(allocation);
             slot
@@ -266,7 +265,7 @@ impl GeometryStore {
             });
             slot
         };
-        MeshHandle {
+        AllocationHandle {
             store: self.id,
             slot,
             generation: self.slots[slot].generation,
@@ -389,22 +388,5 @@ impl PageBuffer {
             range.end = self.free.remove(slot).end;
         }
         self.free.insert(slot, range);
-    }
-}
-
-fn geometry_operation<T>(
-    device: &wgpu::Device,
-    operation: impl FnOnce() -> T,
-) -> Result<T, RenderError> {
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let result = operation();
-    let validation_error = pollster::block_on(validation.pop());
-    let allocation_error = pollster::block_on(out_of_memory.pop());
-    let internal_error = pollster::block_on(internal.pop());
-    match validation_error.or(allocation_error).or(internal_error) {
-        Some(error) => Err(error.into()),
-        None => Ok(result),
     }
 }

@@ -1501,6 +1501,7 @@ dependencies = [
 name = "pulsar-renderer"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "log",
  "pollster",
  "raw-window-handle",
@@ -1514,6 +1515,8 @@ dependencies = [
  "log",
  "naga",
  "pulsar-renderer",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
