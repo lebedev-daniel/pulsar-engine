@@ -168,10 +168,11 @@ versioned function tables, status codes, and an opaque module state token.
 The Host supplies the services table for reporting diagnostics with a severity,
 target, and message. The module supplies the lifecycle table for initialization,
 frame execution, and consuming shutdown. ABI 1.1 adds the optional
-`describe_gameplay` entry after the full ABI 1.0 table prefix. Runtime
-subsystems expose native Rust interfaces to the Host and keep their
-implementation types private. The API crate is an internal dependency of
-the boundary adapters. The
+`describe_gameplay` entry after the full ABI 1.0 table prefix. ABI 1.2
+defines an optional mesh services extension on the Host table and reuses
+the ABI 1.1 lifecycle table layout. Runtime subsystems expose native Rust
+interfaces to the Host and keep their implementation types private. The
+API crate is an internal dependency of the boundary adapters. The
 [ABI declarations and contracts](../../pulsar-engine/api/src/lib.rs) specify
 the signatures, ownership rules, and status values.
 
@@ -189,6 +190,22 @@ fixed table header before accessing the available prefix through raw pointers.
 It checks the advertised capability, slot bounds, alignment, and pointer
 before calling an optional entry. Incompatible revisions require a new major
 version and entry point.
+
+ABI 1.2 groups `load_mesh`, `release_mesh`, and `submit_draw` under one
+Host capability. The full ABI 1.0 services prefix precedes these slots.
+When the capability is clear, the prefix is sufficient. ABI 1.0 and 1.1
+use the prefix with the mesh capability clear. The current Host advertises
+no mesh capability, and the SDK currently negotiates up to ABI 1.1. Host
+and SDK mesh service integration is planned.
+
+The mesh contract allows loading and releasing during initialization and
+frame execution, and draw submission during frame execution. Each
+successful load produces a separate claim for its instance. The handle
+carries a kind, instance identity, slot, and generation. The Host
+validates those fields on release and submission. A draw carries a handle
+and a column-major model matrix by value. The Host keeps meshes for
+accepted draws alive until the frame data is consumed or discarded,
+including draws whose claims were released later in the same frame.
 
 Each side keeps its function table valid for the duration of the module
 session, including shutdown. The module borrows the Host services and context

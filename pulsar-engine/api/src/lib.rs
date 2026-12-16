@@ -54,13 +54,38 @@
 //! likewise requires the consumer to stop module calls and retain the library
 //! and any state the module can still reach.
 //!
+//! # Mesh services
+//!
+//! From ABI 1.2, a Host may advertise [`CAPABILITY_MESH_SERVICES`] and append
+//! all three slots in [`EngineServicesV1_2`]. The module checks the negotiated
+//! version, capability, and each slot before using the group. When the
+//! capability is clear, the [`EngineServices`] prefix is sufficient. ABI
+//! 1.0 and 1.1 use that prefix and leave the mesh capability clear.
+//!
+//! Each successful mesh load gives the instance one Host-managed claim.
+//! Multiple claims may reference the same Runtime mesh. The Host validates
+//! the handle's kind, instance identity, slot, and generation on each release
+//! or draw. Copies of a handle share its claim. A release invalidates the
+//! handle immediately. The Host keeps meshes for accepted draws until those
+//! draws are consumed or discarded, including when a release occurs later
+//! in the same frame.
+//!
+//! Calls are synchronous and use the context lent for the active lifecycle
+//! call. Load and release are allowed in initialization and frame calls.
+//! Draw submission is allowed in frame calls. Service borrows cannot be
+//! deferred or used from destructors. On certified cleanup the Host revokes
+//! service access, invalidates the instance's handles, and releases its
+//! claims. On uncertified cleanup the Host retains its acquisitions under
+//! the lifecycle rules below. A service result does not certify module
+//! lifecycle cleanup.
+//!
 //! # Lifecycle and ownership
 //!
 //! Each provider owns its immutable table and keeps it valid for the session
-//! through shutdown. The Host owns its services context and output storage.
-//! The module borrows the services table and context during each lifecycle
-//! call. The module may call the Host's diagnostic callback synchronously
-//! during that call. The Host serializes boundary calls on the main thread.
+//! through shutdown. The Host owns its services context and any output
+//! storage it supplies. The module borrows the services table and context
+//! during each lifecycle call and may invoke permitted services synchronously.
+//! The Host serializes boundary calls on the main thread.
 //! Reentry into the module and deferred service calls are prohibited.
 //!
 //! The module owns its state and gives the Host an opaque token on successful
@@ -117,12 +142,17 @@ pub const ABI_MAJOR: u32 = 1;
 /// Lowest ABI minor version defined by this crate.
 pub const ABI_MIN_MINOR: u32 = 0;
 /// Highest ABI minor version defined by this crate.
-pub const ABI_MAX_MINOR: u32 = 1;
+pub const ABI_MAX_MINOR: u32 = 2;
 /// NUL-terminated export name for the major-1 [`GameModuleEntryFn`].
 pub const GAME_MODULE_ENTRY_SYMBOL: &[u8] = b"pulsar_game_module_v1\0";
 
-/// The module table supplies the optional gameplay catalog slot in ABI 1.1.
+/// The module lifecycle table supplies the optional gameplay catalog slot from ABI 1.1.
 pub const CAPABILITY_DESCRIBE_GAMEPLAY: u32 = 1 << 0;
+/// The Host services table supplies all three optional mesh slots from ABI 1.2.
+pub const CAPABILITY_MESH_SERVICES: u32 = 1 << 0;
+
+/// Resource kind used in each mesh handle issued by the Host.
+pub const MESH_HANDLE_KIND: u32 = 1;
 
 /// Integer result of an ABI call. Each operation defines its permitted values.
 #[repr(transparent)]
@@ -177,7 +207,8 @@ pub struct TableHeader {
     pub byte_size: u32,
     /// ABI version for which this table was supplied.
     pub version: AbiVersion,
-    /// Optional entries advertised by the provider. ABI 1.0 uses zero bits.
+    /// Optional entries advertised by the provider. Bit assignments are
+    /// specific to the table kind. ABI 1.0 uses zero bits.
     pub capabilities: u32,
 }
 
@@ -228,13 +259,119 @@ pub type ReportDiagnosticFn = unsafe extern "C" fn(
     message: Utf8View,
 ) -> Status;
 
-/// Host-owned functions callable by the Game Module.
+/// The ABI 1.0 prefix of the Host-owned services table.
 #[repr(C)]
 pub struct EngineServices {
     /// Size, version, and capabilities of the Host services table.
     pub header: TableHeader,
     /// Required in ABI 1.0.
     pub report_diagnostic: Option<ReportDiagnosticFn>,
+}
+
+/// Identifies one mesh claim belonging to a Game Module instance.
+///
+/// The Host issues handles. The module copies or returns them unchanged.
+/// Zeroed records are invalid, and copying a live record adds no claim.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MeshHandle {
+    /// Resource kind, set to [`MESH_HANDLE_KIND`].
+    pub kind: u32,
+    /// Slot in the owning instance's claim table.
+    pub slot: u32,
+    /// Nonzero identity unique to the owning module instance.
+    pub owner: u64,
+    /// Nonzero generation of the claim slot.
+    pub generation: u64,
+}
+
+impl MeshHandle {
+    /// Invalid handle value with all fields set to zero.
+    pub const INVALID: Self = Self {
+        kind: 0,
+        slot: 0,
+        owner: 0,
+        generation: 0,
+    };
+}
+
+/// A mesh draw submitted by value for the current frame.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MeshDraw {
+    /// Live mesh claim belonging to the calling instance.
+    pub mesh: MeshHandle,
+    /// Finite model matrix elements in column-major order.
+    pub model: [f32; 16],
+}
+
+/// Acquires a claim on a mesh by logical asset path during initialization or a frame.
+///
+/// Each successful load issues its own claim, including repeated loads of
+/// the same path. The path is borrowed for this call. The output belongs to
+/// the module and may be uninitialized on entry. The Host retains neither
+/// pointer. A failure leaves the output untouched and creates no module claim.
+///
+/// | Result | Meaning |
+/// | --- | --- |
+/// | [`OK`] | Writes the new live handle to `out_mesh`. |
+/// | [`INVALID_ARGUMENT`] | Service access is inactive, the lifecycle call is disallowed, the path view has an invalid shape or invalid UTF-8, or the output is null or misaligned. |
+/// | [`FAILED`] | The Host could not resolve, load, or acquire a claim for the asset. |
+/// | [`PANICKED`] | The Host contained a panic and satisfied the failure postconditions. |
+///
+/// # Safety
+/// The caller uses the context lent by the Host on the main thread. A path
+/// with a valid view shape must meet [`Utf8View`]'s borrow requirements.
+/// A non-null, aligned output must be exclusively writable for one
+/// [`MeshHandle`] and disjoint from the path and Host-owned storage.
+pub type LoadMeshFn =
+    unsafe extern "C" fn(context: *mut c_void, path: Utf8View, out_mesh: *mut MeshHandle) -> Status;
+
+/// Releases one mesh claim during initialization or a frame.
+///
+/// Success invalidates all copies of this handle. Other claims and draws
+/// the Host already accepted keep their mesh available. Failure leaves the
+/// instance's claims unchanged.
+///
+/// | Result | Meaning |
+/// | --- | --- |
+/// | [`OK`] | The Host released the claim. |
+/// | [`INVALID_ARGUMENT`] | Service access is inactive, the lifecycle call is disallowed, or the handle identifies no live claim of this instance. |
+/// | [`FAILED`] | The Host could not complete the release. |
+/// | [`PANICKED`] | The Host contained a panic and satisfied the failure postconditions. |
+///
+/// # Safety
+/// The caller uses the context lent by the Host on the main thread.
+pub type ReleaseMeshFn = unsafe extern "C" fn(context: *mut c_void, mesh: MeshHandle) -> Status;
+
+/// Submits one draw during a frame.
+///
+/// The Host copies the draw into the current frame's data in submission
+/// order. A successful submission remains available after the lifecycle call
+/// for rendering or discard. A failed submission adds no draw.
+///
+/// | Result | Meaning |
+/// | --- | --- |
+/// | [`OK`] | The Host accepted the draw for this frame. |
+/// | [`INVALID_ARGUMENT`] | Service access is inactive, the lifecycle call is disallowed, the handle identifies no live claim of this instance, or the model matrix has a non-finite element. |
+/// | [`FAILED`] | The Host could not store the draw. |
+/// | [`PANICKED`] | The Host contained a panic and satisfied the failure postconditions. |
+///
+/// # Safety
+/// The caller uses the context lent by the Host on the main thread.
+pub type SubmitDrawFn = unsafe extern "C" fn(context: *mut c_void, draw: MeshDraw) -> Status;
+
+/// Host services extension for the optional ABI 1.2 mesh operations.
+#[repr(C)]
+pub struct EngineServicesV1_2 {
+    /// The complete ABI 1.0 layout. Its header describes the provided table.
+    pub v1_0: EngineServices,
+    /// Optional slot guarded by [`CAPABILITY_MESH_SERVICES`].
+    pub load_mesh: Option<LoadMeshFn>,
+    /// Optional slot guarded by [`CAPABILITY_MESH_SERVICES`].
+    pub release_mesh: Option<ReleaseMeshFn>,
+    /// Optional slot guarded by [`CAPABILITY_MESH_SERVICES`].
+    pub submit_draw: Option<SubmitDrawFn>,
 }
 
 /// Creates one module-owned instance after validating the Host services table.
@@ -340,7 +477,10 @@ pub type DescribeGameplayFn = unsafe extern "C" fn(
     diagnostic: CatalogDiagnosticBuffer,
 ) -> Status;
 
-/// Module table extension for the optional ABI 1.1 gameplay catalog.
+/// Module table extension for the optional gameplay catalog.
+///
+/// ABI 1.1 and 1.2 use this layout. The prefix header specifies the
+/// negotiated version.
 #[repr(C)]
 pub struct GameModuleApiV1_1 {
     /// The complete ABI 1.0 layout. Its header describes the provided table.
