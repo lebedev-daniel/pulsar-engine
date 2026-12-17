@@ -4,56 +4,41 @@ use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 
 use pulsar_api::{
-    ABI_MAJOR, AbiVersion, BUFFER_TOO_SMALL, CAPABILITY_DESCRIBE_GAMEPLAY,
+    ABI_MAJOR, ABI_MIN_MINOR, AbiVersion, BUFFER_TOO_SMALL, CAPABILITY_DESCRIBE_GAMEPLAY,
     CAPABILITY_MESH_SERVICES, CLEANUP_INCOMPLETE, CatalogDiagnosticBuffer, EngineServices,
-    EngineServicesV1_2, FAILED, FrameInfo, GameModuleApi, GameModuleApiV1_1, GameModuleDescriptor,
-    INCOMPATIBLE_ABI, INVALID_ARGUMENT, OK, PANICKED, ReportDiagnosticFn, Status, TableHeader,
+    EngineServicesV2_0, FAILED, FrameInfo, GameModuleApi, GameModuleDescriptor, INCOMPATIBLE_ABI,
+    INVALID_ARGUMENT, OK, PANICKED, RenderViewOutput, ReportDiagnosticFn, Status, TableHeader,
+    VIEW_ORTHOGRAPHIC, VIEW_PERSPECTIVE,
 };
 
 use crate::catalog::{self, MAX_BUFFER_SIZE};
 use crate::services::{MeshCallbacks, Services};
 use crate::session::ModuleSession;
+use crate::{Projection, RenderView};
 
-const CATALOG_MINOR: u32 = 1;
-const MESH_SERVICES_MINOR: u32 = 2;
-
-static LIFECYCLE_V1_0: GameModuleApi = lifecycle::<0>(size_of::<GameModuleApi>() as u32, 0);
-static LIFECYCLE_V1_1: GameModuleApiV1_1 = catalog_lifecycle::<CATALOG_MINOR>();
-static LIFECYCLE_V1_2: GameModuleApiV1_1 = catalog_lifecycle::<MESH_SERVICES_MINOR>();
-
-const fn catalog_lifecycle<const MINOR: u32>() -> GameModuleApiV1_1 {
-    GameModuleApiV1_1 {
-        v1_0: lifecycle::<MINOR>(
-            size_of::<GameModuleApiV1_1>() as u32,
-            CAPABILITY_DESCRIBE_GAMEPLAY,
-        ),
-        describe_gameplay: Some(describe_gameplay),
-    }
-}
-
-const fn lifecycle<const MINOR: u32>(byte_size: u32, capabilities: u32) -> GameModuleApi {
-    GameModuleApi {
-        header: TableHeader {
-            byte_size,
-            version: AbiVersion {
-                major: ABI_MAJOR,
-                minor: MINOR,
-            },
-            capabilities,
+static LIFECYCLE: GameModuleApi = GameModuleApi {
+    header: TableHeader {
+        byte_size: size_of::<GameModuleApi>() as u32,
+        version: AbiVersion {
+            major: ABI_MAJOR,
+            minor: ABI_MIN_MINOR,
         },
-        initialize: Some(initialize::<MINOR>),
-        run_frame: Some(run_frame::<MINOR>),
-        shutdown: Some(shutdown::<MINOR>),
-    }
-}
+        capabilities: CAPABILITY_DESCRIBE_GAMEPLAY,
+    },
+    initialize: Some(initialize),
+    run_frame: Some(run_frame),
+    shutdown: Some(shutdown),
+    render_view: Some(render_view),
+    describe_gameplay: Some(describe_gameplay),
+};
 
-/// Negotiates and writes the descriptor for a Game Module ABI major 1 export.
+/// Negotiates and writes the descriptor for a Game Module ABI major 2 export.
 ///
 /// # Safety
 /// If the output pointer is non-null and aligned and its advertised capacity
 /// covers the descriptor, it must point to an exclusively writable buffer with
 /// that capacity.
-pub unsafe fn discover_v1(
+pub unsafe fn discover_v2(
     min_minor: u32,
     max_minor: u32,
     out_descriptor: *mut GameModuleDescriptor,
@@ -67,24 +52,13 @@ pub unsafe fn discover_v1(
         {
             return Err(INVALID_ARGUMENT);
         }
-        let supported = min_minor..=max_minor;
-        // Cast from the full allocations so optional slot reads retain provenance.
-        let (minor, lifecycle) = if supported.contains(&MESH_SERVICES_MINOR) {
-            (MESH_SERVICES_MINOR, (&raw const LIFECYCLE_V1_2).cast())
-        } else if supported.contains(&CATALOG_MINOR) {
-            (CATALOG_MINOR, (&raw const LIFECYCLE_V1_1).cast())
-        } else if supported.contains(&0) {
-            (0, &raw const LIFECYCLE_V1_0)
-        } else {
+        if !(min_minor..=max_minor).contains(&LIFECYCLE.header.version.minor) {
             return Err(INCOMPATIBLE_ABI);
-        };
+        }
 
         Ok(GameModuleDescriptor {
-            version: AbiVersion {
-                major: ABI_MAJOR,
-                minor,
-            },
-            lifecycle,
+            version: LIFECYCLE.header.version,
+            lifecycle: &raw const LIFECYCLE,
         })
     });
 
@@ -165,7 +139,7 @@ fn valid_catalog_buffer(data: *mut u8, capacity: u32) -> bool {
 /// # Safety
 /// The Host supplies service arguments under the ABI contract and an aligned,
 /// exclusively writable, null-initialized token slot.
-unsafe extern "C" fn initialize<const MINOR: u32>(
+unsafe extern "C" fn initialize(
     services: *const EngineServices,
     context: *mut c_void,
     out_state: *mut *mut c_void,
@@ -188,7 +162,7 @@ unsafe extern "C" fn initialize<const MINOR: u32>(
             // SAFETY: The Host lends the table and context for this call. The
             // scoped service validation precedes creation of any instance state.
             unsafe {
-                with_services::<MINOR, _>(services, context, |mut services| {
+                with_services(services, context, |mut services| {
                     let session = ModuleSession::new(&mut services).map_err(|()| FAILED)?;
                     candidate
                         .insert(session)
@@ -223,7 +197,7 @@ unsafe extern "C" fn initialize<const MINOR: u32>(
 /// # Safety
 /// The Host supplies the unchanged live session token and valid service
 /// arguments. Calls are serialized on the main thread, with no reentry.
-unsafe extern "C" fn run_frame<const MINOR: u32>(
+unsafe extern "C" fn run_frame(
     services: *const EngineServices,
     context: *mut c_void,
     state: *mut c_void,
@@ -245,7 +219,7 @@ unsafe extern "C" fn run_frame<const MINOR: u32>(
             // SAFETY: The Host lends both service arguments for this call. The
             // scoped service borrow ends before returning to the Host.
             let dispatch = unsafe {
-                with_services::<MINOR, _>(services, context, |mut services| {
+                with_services(services, context, |mut services| {
                     session.run_frame(frame.into(), &mut services)
                 })
             };
@@ -261,10 +235,68 @@ unsafe extern "C" fn run_frame<const MINOR: u32>(
 }
 
 /// # Safety
+/// The Host supplies the live session token and exclusive output storage
+/// under `RenderViewFn`'s contract. Calls are serialized without reentry.
+unsafe extern "C" fn render_view(state: *const c_void, out_view: *mut RenderViewOutput) -> Status {
+    let session = state.cast::<ModuleSession>();
+    if session.is_null() || !session.is_aligned() {
+        return CLEANUP_INCOMPLETE;
+    }
+    if out_view.is_null() || !out_view.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+
+    // SAFETY: The original live token is borrowed for this serialized call.
+    let session = unsafe { &*session };
+    if session.cleanup_uncertain() {
+        return CLEANUP_INCOMPLETE;
+    }
+    let result = contain_unwind(
+        PANICKED,
+        AssertUnwindSafe(|| {
+            Ok(session
+                .render_view()
+                .map_or(RenderViewOutput::NONE, encode_view))
+        }),
+    );
+    match result {
+        Ok(view) => {
+            // SAFETY: The output is aligned and exclusively writable for this call.
+            unsafe { out_view.write(view) };
+            OK
+        }
+        Err(status) => status,
+    }
+}
+
+fn encode_view(view: RenderView) -> RenderViewOutput {
+    let (projection_kind, vertical, near, far) = match view.projection {
+        Projection::Perspective {
+            vertical_fov,
+            near,
+            far,
+        } => (VIEW_PERSPECTIVE, vertical_fov, near, far),
+        Projection::Orthographic {
+            vertical_size,
+            near,
+            far,
+        } => (VIEW_ORTHOGRAPHIC, vertical_size, near, far),
+    };
+    RenderViewOutput {
+        projection_kind,
+        origin: view.origin.to_array(),
+        orientation_xyzw: view.orientation.to_array(),
+        vertical,
+        near,
+        far,
+    }
+}
+
+/// # Safety
 /// The Host supplies the unchanged live session token and valid service
 /// arguments. All frame dispatch has stopped and this is the only shutdown
 /// call for the token.
-unsafe extern "C" fn shutdown<const MINOR: u32>(
+unsafe extern "C" fn shutdown(
     services: *const EngineServices,
     context: *mut c_void,
     state: *mut c_void,
@@ -279,7 +311,7 @@ unsafe extern "C" fn shutdown<const MINOR: u32>(
         // Host has stopped dispatch and calls shutdown exactly once.
         let session = unsafe { Box::from_raw(session) };
         // SAFETY: The Host keeps the table and context available for shutdown.
-        let validation = unsafe { with_services::<MINOR, _>(services, context, |_| ()) };
+        let validation = unsafe { with_services(services, context, |_| ()) };
         drop_session(*session)?;
         validation.map_err(|_| FAILED)
     })
@@ -318,7 +350,7 @@ enum ServiceArgumentsError {
 /// accurately advertised bytes, and a valid context for the duration of this
 /// call. It supplies valid nullable C function pointers in populated slots.
 /// Service access is on the main thread and prohibits reentry.
-unsafe fn with_services<const MINOR: u32, R>(
+unsafe fn with_services<R>(
     services: *const EngineServices,
     context: *mut c_void,
     use_services: impl for<'call> FnOnce(Services<'call>) -> R,
@@ -333,10 +365,7 @@ unsafe fn with_services<const MINOR: u32, R>(
     // covers only that header, whose alignment was checked above.
     let header = unsafe { &*header };
     let byte_size = header.byte_size as usize;
-    if header.version.major != ABI_MAJOR
-        || header.version.minor != MINOR
-        || byte_size < size_of::<EngineServices>()
-    {
+    if header.version != LIFECYCLE.header.version || byte_size < size_of::<EngineServices>() {
         return Err(ServiceArgumentsError::Incompatible);
     }
 
@@ -349,32 +378,31 @@ unsafe fn with_services<const MINOR: u32, R>(
             offset_of!(EngineServices, report_diagnostic),
         )
     }?;
-    let mesh =
-        if MINOR >= MESH_SERVICES_MINOR && header.capabilities & CAPABILITY_MESH_SERVICES != 0 {
-            // SAFETY: The Host advertises all three mesh fields for this minor.
-            // Each read checks the advertised bounds, alignment, and pointer.
-            Some(unsafe {
-                MeshCallbacks {
-                    load_mesh: read_service_slot(
-                        services,
-                        byte_size,
-                        offset_of!(EngineServicesV1_2, load_mesh),
-                    )?,
-                    release_mesh: read_service_slot(
-                        services,
-                        byte_size,
-                        offset_of!(EngineServicesV1_2, release_mesh),
-                    )?,
-                    submit_draw: read_service_slot(
-                        services,
-                        byte_size,
-                        offset_of!(EngineServicesV1_2, submit_draw),
-                    )?,
-                }
-            })
-        } else {
-            None
-        };
+    let mesh = if header.capabilities & CAPABILITY_MESH_SERVICES != 0 {
+        // SAFETY: The Host advertises all three mesh fields.
+        // Each read checks the advertised bounds, alignment, and pointer.
+        Some(unsafe {
+            MeshCallbacks {
+                load_mesh: read_service_slot(
+                    services,
+                    byte_size,
+                    offset_of!(EngineServicesV2_0, load_mesh),
+                )?,
+                release_mesh: read_service_slot(
+                    services,
+                    byte_size,
+                    offset_of!(EngineServicesV2_0, release_mesh),
+                )?,
+                submit_draw: read_service_slot(
+                    services,
+                    byte_size,
+                    offset_of!(EngineServicesV2_0, submit_draw),
+                )?,
+            }
+        })
+    } else {
+        None
+    };
     // SAFETY: The validated callbacks and context are lent by the Host. The
     // higher-ranked closure keeps the lifetime local to this invocation.
     let services = unsafe { Services::new(context, report, mesh) };

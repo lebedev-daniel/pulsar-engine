@@ -238,7 +238,7 @@ impl<'call> Services<'call> {
     /// Submits one draw with the supplied model transform during a frame.
     ///
     /// The SDK normalizes the quaternion and sends a finite column-major
-    /// matrix to the Host. The Host copies the draw for the current frame.
+    /// mesh-local-to-world matrix to the Host for the current frame.
     pub fn draw_mesh(&mut self, handle: MeshHandle, transform: Transform) -> Result<(), MeshError> {
         let mesh = self.mesh.ok_or(MeshError::Unavailable)?;
         let rotation = Vec4::from(transform.rotation)

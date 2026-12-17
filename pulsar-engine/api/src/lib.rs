@@ -10,7 +10,7 @@
 //!
 //! The Host looks up the entry point named by [`GAME_MODULE_ENTRY_SYMBOL`].
 //! [`GameModuleEntryFn`] negotiates the highest shared minor version within
-//! major 1 and returns a [`GameModuleDescriptor`]. The Host validates the
+//! major 2 and returns a [`GameModuleDescriptor`]. The Host validates the
 //! descriptor and lifecycle table before initialization. The module validates
 //! [`EngineServices`] for the same version before creating an instance.
 //!
@@ -39,8 +39,8 @@
 //!
 //! # Gameplay catalog
 //!
-//! From ABI 1.1, a module may advertise [`CAPABILITY_DESCRIBE_GAMEPLAY`] and
-//! supply [`GameModuleApiV1_1::describe_gameplay`]. The slot returns a copy of
+//! A module may advertise [`CAPABILITY_DESCRIBE_GAMEPLAY`] and supply
+//! [`GameModuleApi::describe_gameplay`]. The slot returns a copy of
 //! linked registration metadata. It uses no lifecycle token or Host services.
 //! A consumer may call it before initialization or after certified shutdown
 //! while the module is loaded. Consumers serialize boundary calls on the main
@@ -56,11 +56,10 @@
 //!
 //! # Mesh services
 //!
-//! From ABI 1.2, a Host may advertise [`CAPABILITY_MESH_SERVICES`] and append
-//! all three slots in [`EngineServicesV1_2`]. The module checks the negotiated
-//! version, capability, and each slot before using the group. When the
-//! capability is clear, the [`EngineServices`] prefix is sufficient. ABI
-//! 1.0 and 1.1 use that prefix and leave the mesh capability clear.
+//! A Host may advertise [`CAPABILITY_MESH_SERVICES`] and append all three
+//! slots in [`EngineServicesV2_0`]. The module checks the negotiated version,
+//! capability, and each slot before using the group. When the capability is
+//! clear, the [`EngineServices`] prefix is sufficient.
 //!
 //! Each successful mesh load gives the instance one Host-managed claim.
 //! Multiple claims may reference the same Runtime mesh. The Host validates
@@ -79,12 +78,20 @@
 //! the lifecycle rules below. A service result does not certify module
 //! lifecycle cleanup.
 //!
+//! # Render view
+//!
+//! ABI 2.0 requires [`GameModuleApi::render_view`]. The Host calls it once
+//! per render frame after simulation updates and before preparing the scene.
+//! The operation borrows a live session token and writes a world-space view
+//! or an explicit absence into Host-owned storage. It uses no Host services.
+//!
 //! # Lifecycle and ownership
 //!
 //! Each provider owns its immutable table and keeps it valid for the session
 //! through shutdown. The Host owns its services context and any output
 //! storage it supplies. The module borrows the services table and context
-//! during each lifecycle call and may invoke permitted services synchronously.
+//! during initialization, frame execution, and shutdown, and may invoke
+//! permitted services synchronously during those calls.
 //! The Host serializes boundary calls on the main thread.
 //! Reentry into the module and deferred service calls are prohibited.
 //!
@@ -101,6 +108,8 @@
 //! | Initialize | [`INVALID_ARGUMENT`], [`INCOMPATIBLE_ABI`], [`FAILED`], [`PANICKED`] | Partial module state has been released and the output remains null. The Host rolls back its acquisitions and may unload without calling shutdown. |
 //! | Run frame | [`OK`] | The token remains valid for subsequent frames and shutdown. |
 //! | Run frame | [`INVALID_ARGUMENT`], [`FAILED`], [`PANICKED`] | The same token remains safe to destroy. The Host stops scheduling frames and must call shutdown once before unloading. |
+//! | Render view | [`OK`] | The view output is initialized and the token remains live. |
+//! | Render view | [`INVALID_ARGUMENT`], [`FAILED`], [`PANICKED`] | The output is untouched and the same token remains safe to destroy. The Host stops scheduling frames and must call shutdown once before unloading. |
 //! | Shut down | [`OK`], [`FAILED`], [`PANICKED`] | The token is consumed and module cleanup is complete. The Host may unload after completing its own cleanup. |
 //! | Any lifecycle operation | [`CLEANUP_INCOMPLETE`] | Cleanup or continued token validity cannot be established. The Host makes no further module calls and retains the library and state. A shutdown call still consumes the token. |
 //!
@@ -141,17 +150,17 @@ pub mod view;
 use core::ffi::c_void;
 
 /// Major version selected by the Game Module entry point.
-pub const ABI_MAJOR: u32 = 1;
+pub const ABI_MAJOR: u32 = 2;
 /// Lowest ABI minor version defined by this crate.
 pub const ABI_MIN_MINOR: u32 = 0;
 /// Highest ABI minor version defined by this crate.
-pub const ABI_MAX_MINOR: u32 = 2;
-/// NUL-terminated export name for the major-1 [`GameModuleEntryFn`].
-pub const GAME_MODULE_ENTRY_SYMBOL: &[u8] = b"pulsar_game_module_v1\0";
+pub const ABI_MAX_MINOR: u32 = 0;
+/// NUL-terminated export name for the major-2 [`GameModuleEntryFn`].
+pub const GAME_MODULE_ENTRY_SYMBOL: &[u8] = b"pulsar_game_module_v2\0";
 
-/// The module lifecycle table supplies the optional gameplay catalog slot from ABI 1.1.
+/// The module lifecycle table supplies the optional gameplay catalog slot.
 pub const CAPABILITY_DESCRIBE_GAMEPLAY: u32 = 1 << 0;
-/// The Host services table supplies all three optional mesh slots from ABI 1.2.
+/// The Host services table supplies all three optional mesh slots.
 pub const CAPABILITY_MESH_SERVICES: u32 = 1 << 0;
 
 /// Resource kind used in each mesh handle issued by the Host.
@@ -211,7 +220,7 @@ pub struct TableHeader {
     /// ABI version for which this table was supplied.
     pub version: AbiVersion,
     /// Optional entries advertised by the provider. Bit assignments are
-    /// specific to the table kind. ABI 1.0 uses zero bits.
+    /// specific to the table kind.
     pub capabilities: u32,
 }
 
@@ -262,12 +271,12 @@ pub type ReportDiagnosticFn = unsafe extern "C" fn(
     message: Utf8View,
 ) -> Status;
 
-/// The ABI 1.0 prefix of the Host-owned services table.
+/// The required prefix of the ABI 2.0 Host-owned services table.
 #[repr(C)]
 pub struct EngineServices {
     /// Size, version, and capabilities of the Host services table.
     pub header: TableHeader,
-    /// Required in ABI 1.0.
+    /// Required in ABI 2.0.
     pub report_diagnostic: Option<ReportDiagnosticFn>,
 }
 
@@ -304,7 +313,7 @@ impl MeshHandle {
 pub struct MeshDraw {
     /// Live mesh claim belonging to the calling instance.
     pub mesh: MeshHandle,
-    /// Finite model matrix elements in column-major order.
+    /// Finite mesh-local-to-world model matrix elements in column-major order.
     pub model: [f32; 16],
 }
 
@@ -364,11 +373,11 @@ pub type ReleaseMeshFn = unsafe extern "C" fn(context: *mut c_void, mesh: MeshHa
 /// The caller uses the context lent by the Host on the main thread.
 pub type SubmitDrawFn = unsafe extern "C" fn(context: *mut c_void, draw: MeshDraw) -> Status;
 
-/// Host services extension for the optional ABI 1.2 mesh operations.
+/// Host services extension for the optional ABI 2.0 mesh operations.
 #[repr(C)]
-pub struct EngineServicesV1_2 {
-    /// The complete ABI 1.0 layout. Its header describes the provided table.
-    pub v1_0: EngineServices,
+pub struct EngineServicesV2_0 {
+    /// The required services prefix. Its header describes the provided table.
+    pub base: EngineServices,
     /// Optional slot guarded by [`CAPABILITY_MESH_SERVICES`].
     pub load_mesh: Option<LoadMeshFn>,
     /// Optional slot guarded by [`CAPABILITY_MESH_SERVICES`].
@@ -414,17 +423,69 @@ pub type ShutdownFn = unsafe extern "C" fn(
     state: *mut c_void,
 ) -> Status;
 
-/// The ABI 1.0 prefix of the module-owned function table.
+/// No scene view is available for this frame.
+pub const VIEW_NONE: u32 = 0;
+/// The output describes a perspective view.
+pub const VIEW_PERSPECTIVE: u32 = 1;
+/// The output describes an orthographic view.
+pub const VIEW_ORTHOGRAPHIC: u32 = 2;
+
+/// Host-owned output for one render frame in right-handed Z-up engine coordinates.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RenderViewOutput {
+    /// One of [`VIEW_NONE`], [`VIEW_PERSPECTIVE`], or [`VIEW_ORTHOGRAPHIC`].
+    /// The Host skips scene rendering and reports an invalid view for unknown tags.
+    pub projection_kind: u32,
+    pub origin: [f32; 3],
+    /// Quaternion in X, Y, Z, W component order. Identity faces +X with +Z up.
+    pub orientation_xyzw: [f32; 4],
+    /// Vertical field of view in radians for perspective, or full vertical size for orthographic.
+    pub vertical: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl RenderViewOutput {
+    /// An absent view. The consumer ignores all fields except the tag.
+    pub const NONE: Self = Self {
+        projection_kind: VIEW_NONE,
+        origin: [0.0; 3],
+        orientation_xyzw: [0.0; 4],
+        vertical: 0.0,
+        near: 0.0,
+        far: 0.0,
+    };
+}
+
+/// Acquires the game view after the simulation updates for a render frame.
+///
+/// [`OK`] initializes the entire output, including when a view is absent.
+/// An error leaves the output untouched. The callback retains neither the
+/// output pointer nor access to any Host services.
+///
+/// # Safety
+/// The Host supplies the unchanged live session token and serializes calls on
+/// the main thread without reentry. A non-null, aligned output must be
+/// exclusively writable for one record and disjoint from the session.
+pub type RenderViewFn =
+    unsafe extern "C" fn(state: *const c_void, out_view: *mut RenderViewOutput) -> Status;
+
+/// The ABI 2.0 module-owned function table.
 #[repr(C)]
 pub struct GameModuleApi {
     /// Size, version, and capabilities of the module lifecycle table.
     pub header: TableHeader,
-    /// Required in ABI 1.0.
+    /// Required in ABI 2.0.
     pub initialize: Option<InitializeFn>,
-    /// Required in ABI 1.0.
+    /// Required in ABI 2.0.
     pub run_frame: Option<RunFrameFn>,
-    /// Required in ABI 1.0.
+    /// Required in ABI 2.0.
     pub shutdown: Option<ShutdownFn>,
+    /// Required in ABI 2.0.
+    pub render_view: Option<RenderViewFn>,
+    /// Optional slot guarded by [`CAPABILITY_DESCRIBE_GAMEPLAY`].
+    pub describe_gameplay: Option<DescribeGameplayFn>,
 }
 
 /// Optional caller-owned diagnostic output for [`DescribeGameplayFn`].
@@ -480,18 +541,6 @@ pub type DescribeGameplayFn = unsafe extern "C" fn(
     diagnostic: CatalogDiagnosticBuffer,
 ) -> Status;
 
-/// Module table extension for the optional gameplay catalog.
-///
-/// ABI 1.1 and 1.2 use this layout. The prefix header specifies the
-/// negotiated version.
-#[repr(C)]
-pub struct GameModuleApiV1_1 {
-    /// The complete ABI 1.0 layout. Its header describes the provided table.
-    pub v1_0: GameModuleApi,
-    /// Optional slot guarded by [`CAPABILITY_DESCRIBE_GAMEPLAY`].
-    pub describe_gameplay: Option<DescribeGameplayFn>,
-}
-
 /// Host-owned output written by successful module discovery.
 #[repr(C)]
 pub struct GameModuleDescriptor {
@@ -501,7 +550,7 @@ pub struct GameModuleDescriptor {
     pub lifecycle: *const GameModuleApi,
 }
 
-/// Signature of the module export named `pulsar_game_module_v1`.
+/// Signature of the module export named `pulsar_game_module_v2`.
 ///
 /// The Host supplies an inclusive minor version range and the byte capacity
 /// of an aligned, exclusively writable descriptor buffer. An inverted range,

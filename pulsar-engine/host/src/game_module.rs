@@ -9,15 +9,17 @@ use std::time::Instant;
 
 use libloading::Library;
 use pulsar_api::{
-    self as abi, AbiVersion, DiagnosticLevel, EngineServices, EngineServicesV1_2, FrameInfo,
+    self as abi, AbiVersion, DiagnosticLevel, EngineServices, EngineServicesV2_0, FrameInfo,
     GameModuleApi, GameModuleDescriptor, GameModuleEntryFn, InitializeFn, MeshDraw, MeshHandle,
-    RunFrameFn, ShutdownFn, Status, TableHeader, Utf8View,
+    RenderViewFn, RenderViewOutput, RunFrameFn, ShutdownFn, Status, TableHeader, Utf8View,
 };
-use pulsar_runtime::{DrawCommand, EngineRuntime, Mat4, MeshHandle as RuntimeMeshHandle};
+use pulsar_runtime::{
+    DrawCommand, EngineRuntime, Mat4, MeshHandle as RuntimeMeshHandle, Projection, Quat,
+    RenderView, Vec3,
+};
 
 use crate::{HostError, LOG_TARGET};
 
-const MESH_SERVICES_MINOR: u32 = 2;
 static LAST_INSTANCE_ID: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct GameModule {
@@ -33,6 +35,7 @@ struct Lifecycle {
     initialize: InitializeFn,
     run_frame: RunFrameFn,
     shutdown: ShutdownFn,
+    render_view: RenderViewFn,
 }
 
 enum InstanceState {
@@ -69,11 +72,11 @@ impl GameModule {
                 path.display()
             ))
         })?;
-        // SAFETY: This symbol is reserved for the declared major-1 ABI entry.
+        // SAFETY: This symbol is reserved for the declared major-2 ABI entry.
         let entry = unsafe { library.get::<GameModuleEntryFn>(abi::GAME_MODULE_ENTRY_SYMBOL) }
             .map_err(|error| {
                 io::Error::other(format!(
-                    "Could not find pulsar_game_module_v1 in {}: {error}",
+                    "Could not find pulsar_game_module_v2 in {}: {error}",
                     path.display()
                 ))
             })?;
@@ -130,12 +133,10 @@ impl GameModule {
     }
 
     pub(crate) fn initialize(&mut self, runtime: &mut EngineRuntime) -> Result<(), HostError> {
-        if self.services.supports_meshes() {
-            let previous_id = LAST_INSTANCE_ID
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .map_err(|_| io::Error::other("Game Module instance identities exhausted"))?;
-            self.services.owner = previous_id + 1;
-        }
+        let previous_id = LAST_INSTANCE_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| io::Error::other("Game Module instance identities exhausted"))?;
+        self.services.owner = previous_id + 1;
         let mut token = ptr::null_mut();
         let initialize = self.lifecycle.initialize;
         let status = self
@@ -221,6 +222,62 @@ impl GameModule {
         }
     }
 
+    pub(crate) fn render_view(&mut self) -> Result<Option<RenderView>, HostError> {
+        let InstanceState::Live(instance) = &self.instance else {
+            return Err(io::Error::other("Game Module instance is unavailable").into());
+        };
+        let mut output = RenderViewOutput {
+            projection_kind: u32::MAX,
+            ..RenderViewOutput::NONE
+        };
+        // SAFETY: The original live token and exclusive output storage are
+        // lent for this serialized call. The module remains loaded.
+        let status = unsafe { (self.lifecycle.render_view)(instance.token.as_ptr(), &mut output) };
+        match status {
+            abi::OK => {}
+            abi::INVALID_ARGUMENT | abi::FAILED | abi::PANICKED => {
+                return Err(lifecycle_error(
+                    &self.path,
+                    "acquire the render view from",
+                    status,
+                    true,
+                ));
+            }
+            _ => {
+                self.instance = InstanceState::CleanupUnverified;
+                return Err(lifecycle_error(
+                    &self.path,
+                    "acquire the render view from",
+                    status,
+                    false,
+                ));
+            }
+        }
+
+        let projection = match output.projection_kind {
+            abi::VIEW_NONE => return Ok(None),
+            abi::VIEW_PERSPECTIVE => Projection::Perspective {
+                vertical_fov: output.vertical,
+                near: output.near,
+                far: output.far,
+            },
+            abi::VIEW_ORTHOGRAPHIC => Projection::Orthographic {
+                vertical_size: output.vertical,
+                near: output.near,
+                far: output.far,
+            },
+            tag => {
+                log::warn!(target: LOG_TARGET, "Skipping scene rendering for Game Module {} with unknown RenderView projection tag {tag}", self.path.display());
+                return Ok(None);
+            }
+        };
+        Ok(Some(RenderView {
+            origin: Vec3::from_array(output.origin),
+            orientation: Quat::from_array(output.orientation_xyzw),
+            projection,
+        }))
+    }
+
     pub(crate) fn frame_draws(&self) -> &[DrawCommand] {
         &self.services.draws
     }
@@ -288,49 +345,41 @@ impl Lifecycle {
             return Err("required lifecycle prefix is too small or misaligned");
         }
 
-        // SAFETY: The full prefix, including all three slots and their
-        // alignment and padding, is covered by the validated table. Copy
+        // SAFETY: The validated table covers all required slots. Copy
         // only the required fields through the original raw pointer.
-        let (initialize, run_frame, shutdown) =
-            unsafe { ((*table).initialize, (*table).run_frame, (*table).shutdown) };
+        let (initialize, run_frame, shutdown, render_view) = unsafe {
+            (
+                (*table).initialize,
+                (*table).run_frame,
+                (*table).shutdown,
+                (*table).render_view,
+            )
+        };
         Ok(Self {
             initialize: initialize.ok_or("missing initialize callback")?,
             run_frame: run_frame.ok_or("missing run_frame callback")?,
             shutdown: shutdown.ok_or("missing shutdown callback")?,
+            render_view: render_view.ok_or("missing render_view callback")?,
         })
     }
 }
 
-static SERVICES_V1_0: EngineServices = services_prefix(0);
-static SERVICES_V1_1: EngineServices = services_prefix(1);
-static SERVICES_V1_2: EngineServicesV1_2 = EngineServicesV1_2 {
-    v1_0: services_prefix(MESH_SERVICES_MINOR),
+static SERVICES: EngineServicesV2_0 = EngineServicesV2_0 {
+    base: EngineServices {
+        header: TableHeader {
+            byte_size: size_of::<EngineServicesV2_0>() as u32,
+            version: AbiVersion {
+                major: abi::ABI_MAJOR,
+                minor: abi::ABI_MIN_MINOR,
+            },
+            capabilities: abi::CAPABILITY_MESH_SERVICES,
+        },
+        report_diagnostic: Some(report_diagnostic),
+    },
     load_mesh: Some(load_mesh),
     release_mesh: Some(release_mesh),
     submit_draw: Some(submit_draw),
 };
-
-const fn services_prefix(minor: u32) -> EngineServices {
-    let (byte_size, capabilities) = if minor >= MESH_SERVICES_MINOR {
-        (
-            size_of::<EngineServicesV1_2>(),
-            abi::CAPABILITY_MESH_SERVICES,
-        )
-    } else {
-        (size_of::<EngineServices>(), 0)
-    };
-    EngineServices {
-        header: TableHeader {
-            byte_size: byte_size as u32,
-            version: AbiVersion {
-                major: abi::ABI_MAJOR,
-                minor,
-            },
-            capabilities,
-        },
-        report_diagnostic: Some(report_diagnostic),
-    }
-}
 
 enum LifecycleCall {
     Initialize,
@@ -371,22 +420,14 @@ impl HostServices {
         }
     }
 
-    fn supports_meshes(&self) -> bool {
-        self.version.minor >= MESH_SERVICES_MINOR
-    }
-
     fn call(
         &mut self,
         kind: LifecycleCall,
         runtime: &mut EngineRuntime,
         invoke: impl FnOnce(*const EngineServices, *mut c_void) -> Status,
     ) -> Status {
-        let table = match self.version.minor {
-            0 => &raw const SERVICES_V1_0,
-            1 => &raw const SERVICES_V1_1,
-            // Preserve provenance for the appended slots.
-            _ => (&raw const SERVICES_V1_2).cast(),
-        };
+        // Preserve provenance for the appended mesh slots.
+        let table = (&raw const SERVICES).cast();
         self.active_call = Some(ActiveCall {
             kind,
             runtime: NonNull::from(runtime),
@@ -603,9 +644,6 @@ unsafe fn with_mesh_services(
     else {
         return abi::INVALID_ARGUMENT;
     };
-    if !services.supports_meshes() {
-        return abi::INVALID_ARGUMENT;
-    }
     contain_service_unwind(|| invoke(services, runtime))
 }
 

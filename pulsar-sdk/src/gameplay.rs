@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::RenderView;
+
 pub(crate) mod properties;
 pub(crate) mod registry;
 mod world;
@@ -78,10 +80,26 @@ pub trait TickEntity: EntityBehavior {
     fn tick(&mut self, ctx: &mut TickContext<'_>);
 }
 
-/// Initialization behavior for a World's GameRules.
+/// Initialization and view selection behavior for a World's GameRules.
 pub trait GameRulesBehavior: GameRules {
     fn init(&mut self, _ctx: &mut InitContext<'_>) -> Result<(), InitError> {
         Ok(())
+    }
+
+    /// Selects the game's view from the World state for the current render frame.
+    fn render_view(&self, _ctx: &ViewContext<'_>) -> Option<RenderView> {
+        None
+    }
+}
+
+/// Read-only access to the World after simulation updates for a render frame.
+pub struct ViewContext<'a> {
+    pub(crate) world: &'a World,
+}
+
+impl ViewContext<'_> {
+    pub fn world(&self) -> &World {
+        self.world
     }
 }
 

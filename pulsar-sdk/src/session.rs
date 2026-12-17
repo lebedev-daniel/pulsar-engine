@@ -3,7 +3,7 @@ use std::time::Duration;
 use pulsar_api::FrameInfo;
 
 use crate::gameplay::registry::{GameRulesInstance, Registry};
-use crate::{DiagnosticLevel, Services, World};
+use crate::{DiagnosticLevel, RenderView, Services, ViewContext, World};
 
 pub(crate) struct FrameTiming {
     frame_index: u64,
@@ -94,6 +94,12 @@ impl ModuleSession {
         );
         self.last_frame = Some(frame);
         Ok(())
+    }
+
+    pub(crate) fn render_view(&self) -> Option<RenderView> {
+        let game_rules = self.game_rules.as_ref()?;
+        let context = ViewContext { world: &self.world };
+        (game_rules.registration.render_view)(game_rules.value.as_ref(), &context)
     }
 
     pub(crate) fn cleanup_uncertain(&self) -> bool {

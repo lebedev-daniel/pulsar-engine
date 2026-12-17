@@ -9,11 +9,12 @@ The [engine libraries](pulsar-engine/) in the Cargo workspace are
 `pulsar-api`, `pulsar-host`, `pulsar-runtime`, and `pulsar-renderer`. The
 workspace also includes the standalone [Pulsar SDK](pulsar-sdk/),
 [Pulsar CLI](pulsar-cli/), and a triangle example. The SDK provides the Game
-Module side of ABI 1.0 through 1.2.
+Module side of ABI 2.0.
 A consuming executable supplies its application root and window settings to
 the Engine Host. The Host loads the deployed Game Module and calls it before
 rendering each frame. The example loads a colored triangle from
-`content/meshes/triangle.json` and submits draws with its rotating World transform.
+`content/meshes/triangle.json` and renders it from a Player camera selected
+by GameRules.
 
 ## Getting started
 
@@ -26,10 +27,10 @@ cargo pulsar run
 ```
 
 The CLI discovers `triangle-example` and stages its Launcher, Game Module,
-and the shared `content/` directory. Look for the `Spinner loaded mesh` and
-`Spinner ticked` logs. The Host presents a cleared window while view selection
-from GameRules is pending. Use `cargo pulsar build` to stage the application
-and print its path without opening a window.
+and the shared `content/` directory. The window shows a colored triangle
+rotating around its vertical axis. Use `cargo pulsar build` to stage the
+application and print its path without opening a window. Rebuild and stage
+the Launcher and Game Module together when updating the ABI.
 
 Run `cargo check --workspace` to check the workspace, including both Triangle
 targets.

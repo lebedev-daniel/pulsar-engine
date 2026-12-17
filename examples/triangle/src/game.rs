@@ -1,4 +1,6 @@
-//! GameRules and entity lifecycle example that submits draws for a rotating mesh.
+//! GameRules selects the view of a rotating mesh from a Player's Camera.
+
+use std::f32::consts::FRAC_PI_2;
 
 use pulsar_sdk::prelude::*;
 
@@ -8,7 +10,9 @@ const TRIANGLE_MESH: &str = "meshes/triangle.json";
 
 #[derive(Default, GameRules)]
 #[game_rules(default, tick)]
-struct TriangleRules;
+struct TriangleRules {
+    player: Option<EntityId>,
+}
 
 impl GameRulesBehavior for TriangleRules {
     fn init(&mut self, ctx: &mut InitContext<'_>) -> Result<(), InitError> {
@@ -19,19 +23,37 @@ impl GameRulesBehavior for TriangleRules {
         );
         Ok(())
     }
+
+    fn render_view(&self, ctx: &ViewContext<'_>) -> Option<RenderView> {
+        let player_id = self.player?;
+        let world = ctx.world();
+        let player = world.get::<Player>(player_id)?;
+        Some(player.camera.render_view(world.transform(player_id)?))
+    }
 }
 
 impl TickGameRules for TriangleRules {
     fn tick(&mut self, ctx: &mut TickContext<'_>) {
         if ctx.tick_index() != 0 {
+            if self.player.is_none() {
+                // Creation assigns the Player's handle at the end of the first step.
+                let world = ctx.world();
+                self.player = world
+                    .entities()
+                    .find(|&id| world.entity_type(id) == Some(Player::TYPE_ID));
+            }
             return;
         }
 
-        let transform = Transform {
-            translation: Vec3::new(0.0, 0.0, 0.5),
+        // Stand the mesh upright with its front facing the Player's view.
+        let spinner_transform = Transform {
+            rotation: Quat::from_rotation_z(-FRAC_PI_2) * Quat::from_rotation_x(FRAC_PI_2),
             ..Transform::IDENTITY
         };
-        if let Err(error) = ctx.create(Spinner::default(), transform) {
+        let queued = ctx
+            .create(Player::default(), Transform::IDENTITY)
+            .and_then(|()| ctx.create(Spinner::default(), spinner_transform));
+        if let Err(error) = queued {
             let message = error.to_string();
             let _ = ctx
                 .services()
@@ -39,6 +61,29 @@ impl TickGameRules for TriangleRules {
         }
     }
 }
+
+#[derive(Entity)]
+struct Player {
+    camera: Camera,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self {
+            camera: Camera {
+                local_offset: Vec3::new(-2.5, 0.0, 0.0),
+                local_rotation: Quat::IDENTITY,
+                projection: Projection::Perspective {
+                    vertical_fov: 60.0_f32.to_radians(),
+                    near: 0.1,
+                    far: 100.0,
+                },
+            },
+        }
+    }
+}
+
+impl EntityBehavior for Player {}
 
 #[derive(Default, Entity)]
 #[entity(tick)]
@@ -69,7 +114,7 @@ impl TickEntity for Spinner {
         let Some(transform) = ctx.world_mut().transform_mut(id) else {
             return;
         };
-        transform.rotation *= Quat::from_rotation_y(delta);
+        transform.rotation = Quat::from_rotation_z(delta) * transform.rotation;
         let transform = *transform;
 
         let services = ctx.services();

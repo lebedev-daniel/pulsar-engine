@@ -71,6 +71,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 construct: #support::construct_game_rules::<#ident>,
                 init: #support::init_game_rules::<#ident>,
                 tick: #tick,
+                render_view: #support::render_view::<#ident>,
             };
         };
     })

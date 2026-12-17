@@ -8,8 +8,8 @@
 //! ```
 //!
 //! The SDK owns the module session and borrows the Host's [`Services`] during
-//! each lifecycle call. Derive [`Entity`](derive@Entity) for module-scope
-//! structs to register their type. Implement [`EntityBehavior`] to provide
+//! initialization, frame execution, and shutdown. Derive [`Entity`](derive@Entity)
+//! for module-scope structs to register their type. Implement [`EntityBehavior`] to provide
 //! initialization. A module can register default [`GameRules`](derive@GameRules)
 //! to run World-wide behavior, including creating the first entities.
 
@@ -24,7 +24,7 @@ pub use camera::Camera;
 pub use gameplay::{
     CommandError, Entity, EntityBehavior, EntityId, EntityTypeId, GameRules, GameRulesBehavior,
     GameRulesTypeId, InitContext, InitError, MapEntityId, MapId, Quat, TickContext, TickEntity,
-    TickGameRules, Transform, Vec3, World,
+    TickGameRules, Transform, Vec3, ViewContext, World,
 };
 pub use pulsar_api::view::{Projection, RenderView};
 pub use pulsar_sdk_macros::{Entity, GameRules};
@@ -36,19 +36,19 @@ pub mod prelude {
         Camera, CommandError, DiagnosticLevel, Entity, EntityBehavior, EntityId, EntityTypeId,
         GameRules, GameRulesBehavior, GameRulesTypeId, InitContext, InitError, MapEntityId, MapId,
         MeshError, MeshHandle, Projection, Quat, RenderView, ServiceError, Services, TickContext,
-        TickEntity, TickGameRules, Transform, Vec3, World,
+        TickEntity, TickGameRules, Transform, Vec3, ViewContext, World,
     };
 }
 
-/// Exports the ABI major 1 entry point from the Game Module's `cdylib`.
+/// Exports the ABI major 2 entry point from the Game Module's `cdylib`.
 ///
-/// Invoke once at the library crate root. The name `pulsar_game_module_v1` is
+/// Invoke once at the library crate root. The name `pulsar_game_module_v2` is
 /// reserved for this entry point in the linked Game Module. Keep the symbol
 /// visible in the final library when customizing linker settings.
 #[macro_export]
 macro_rules! export_game_module {
     () => {
-        /// Engine Host entry point for Game Module ABI major 1.
+        /// Engine Host entry point for Game Module ABI major 2.
         ///
         /// # Safety
         /// For a non-null, aligned output pointer with sufficient advertised
@@ -56,7 +56,7 @@ macro_rules! export_game_module {
         /// the advertised number of bytes.
         // SAFETY: The Game Module reserves this symbol for its single entry point.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn pulsar_game_module_v1(
+        pub unsafe extern "C" fn pulsar_game_module_v2(
             min_minor: u32,
             max_minor: u32,
             out_descriptor: *mut $crate::__private::GameModuleDescriptor,
@@ -65,7 +65,7 @@ macro_rules! export_game_module {
             // SAFETY: The Engine Host supplies the descriptor buffer under the
             // same contract as the SDK discovery adapter.
             unsafe {
-                $crate::__private::discover_v1(
+                $crate::__private::discover_v2(
                     min_minor,
                     max_minor,
                     out_descriptor,
@@ -78,13 +78,14 @@ macro_rules! export_game_module {
 
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::abi::discover_v1;
+    pub use crate::abi::discover_v2;
     pub use crate::gameplay::properties::{
         PropertyDefault, PropertyDescriptor, PropertyError, PropertyValues, finish_properties,
     };
     pub use crate::gameplay::registry::{
         ENTITY_REGISTRATIONS, EntityRegistration, GAME_RULES_REGISTRATIONS, GameRulesRegistration,
-        construct_game_rules, init_entity, init_game_rules, tick_entity, tick_game_rules,
+        construct_game_rules, init_entity, init_game_rules, render_view, tick_entity,
+        tick_game_rules,
     };
     pub use crate::gameplay::{entity_type_id, game_rules_type_id};
     pub use linkme;
