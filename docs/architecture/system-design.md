@@ -96,7 +96,7 @@ the Runtime directly.
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns graphics device and surface state, mesh data, and GPU geometry. Accepts mesh draws and records, submits, and presents frames. |
 | `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 1.0 through 1.2, including session ownership and scoped diagnostic and mesh services. |
 | `pulsar-cli` | `pulsar-cli/` | Builds, stages, and launches applications as a Cargo subcommand. |
-| `triangle-example` | `examples/triangle` | Contains the Launcher and a Game Module that loads and draws a mesh through ABI 1.2. |
+| `triangle-example` | `examples/triangle` | Contains the Launcher and a Game Module that loads a mesh and submits draws through ABI 1.2. |
 
 The root workspace shares package metadata, dependency versions, a lockfile,
 and the `target/` directory. Engine library dependencies flow from
@@ -784,29 +784,38 @@ responsibilities of each technology.
 
 ### Rendering
 
-The Renderer clears the window surface to a constant color, draws indexed
-triangle meshes from the Paged Mega Buffer in a single forward pass, and
-presents each frame on demand. The Renderer accepts borrowed positions,
-linear RGB colors, and mesh-local indices when creating meshes. It accepts a
-borrowed slice of draw commands for a frame. Each command refers to a mesh by
-its Renderer handle and supplies a column-major model matrix. The forward
-pass uploads the matrices together in an instance-rate vertex buffer and
-draws one instance per command.
+The Runtime supplies an optional `RenderView` and a borrowed slice of scene
+draws to the Renderer. Standalone tools can supply views from their own
+viewports. A `RenderView` contains a world-space origin, quaternion
+orientation, and perspective or orthographic projection. Perspective uses a
+vertical field of view in radians. Orthographic uses a vertical extent in
+world units. Both specify near and far planes. The engine uses right-handed
+Z-up coordinates with +X forward, -Y right, and +Z up. Identity orientation
+looks along +X with +Z up.
+
+The Renderer validates the view, derives the aspect ratio from the actual
+viewport, and converts the pose to view space and the projection to wgpu's
+[0, 1] depth range. Each scene draw identifies an indexed mesh by its Renderer
+handle and supplies a finite, column-major mesh-local-to-world model
+matrix. The forward pass draws meshes from the Paged Mega Buffer, using model
+matrices from an instance-rate vertex buffer and a separate view-projection
+uniform. The mesh pipeline owns the uniform and bind group and recreates
+them with its other device resources. The Renderer creates meshes from
+borrowed positions, linear RGB colors, and mesh-local indices.
+
+The Renderer skips scene draws when the view is absent or invalid. Invalid
+views produce a diagnostic. When presentation is available, the Renderer
+still clears the surface and presents the frame. The Host discards consumed
+or skipped draws and completes deferred mesh releases. The triangle example
+currently submits draws while the Host supplies no view. The planned game
+integration will acquire the view selected by GameRules once per render
+frame after simulation updates and before renderer preparation.
 
 The Runtime mounts `content/` under the application root and loads
 `shaders/triangle.wgsl` as a `ShaderSource` through the resource manager when
 the Renderer requests it. The Renderer retains the validated WGSL text for
-device recovery. It reuses the graphics pipeline while the device and surface
-format stay the same. For ABI 1.2 modules, the Host passes the module's draw
-slice to `EngineRuntime::render_frame_with_draws`. For ABI 1.0 and 1.1 modules,
-it calls `EngineRuntime::render_frame` to present a cleared surface. Native
-Runtime callers can use either frame call.
-
-The view and projection are currently identity matrices, so the model matrix
-maps mesh positions directly to clip space. The Spinner's Y rotation makes
-the triangle appear to squash horizontally. Its translation places the center
-at `z = 0.5`, and its half-width of `0.45` keeps the vertices within the clip
-depth range throughout the rotation. A camera-based view remains planned.
+device recovery. The graphics pipeline is reused while the device and surface
+format stay the same.
 
 A size change invalidates the surface configuration. Zero-sized and occluded
 windows skip drawing. Rendering reconfigures an outdated surface and recreates

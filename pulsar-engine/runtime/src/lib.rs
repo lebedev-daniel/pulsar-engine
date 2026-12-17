@@ -11,7 +11,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use pulsar_renderer::{DrawCommand, Mat4, MeshHandle};
+pub use pulsar_renderer::{DrawCommand, Mat4, MeshHandle, Projection, Quat, RenderView, Vec3};
 use pulsar_renderer::{HasDisplayHandle, HasWindowHandle, Renderer};
 
 use crate::resources::{MeshResource, ResourceHandle, ResourceManager, ShaderSource};
@@ -160,18 +160,17 @@ impl EngineRuntime {
         self.renderer.resize(width, height);
     }
 
-    /// Renders a frame and calls the host's notification immediately before presentation.
-    pub fn render_frame(&mut self, before_present: impl FnMut()) -> Result<(), RuntimeError> {
-        self.renderer.render_frame(before_present)
-    }
-
-    /// Renders the supplied draws and calls the notification just before presentation.
-    pub fn render_frame_with_draws(
+    /// Presents a frame and notifies the caller immediately before presentation.
+    ///
+    /// Draw matrices transform mesh-local positions to world space. An absent
+    /// or invalid view skips scene draws and presents a cleared surface.
+    pub fn render_frame(
         &mut self,
+        view: Option<&RenderView>,
         draws: &[DrawCommand],
         before_present: impl FnMut(),
     ) -> Result<(), RuntimeError> {
-        self.renderer.render_frame_with_draws(draws, before_present)
+        self.renderer.render_frame(view, draws, before_present)
     }
 }
 

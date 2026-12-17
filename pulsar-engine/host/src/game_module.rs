@@ -221,10 +221,8 @@ impl GameModule {
         }
     }
 
-    pub(crate) fn frame_draws(&self) -> Option<&[DrawCommand]> {
-        self.services
-            .supports_meshes()
-            .then_some(self.services.draws.as_slice())
+    pub(crate) fn frame_draws(&self) -> &[DrawCommand] {
+        &self.services.draws
     }
 
     pub(crate) fn finish_frame(&mut self, runtime: &mut EngineRuntime) {

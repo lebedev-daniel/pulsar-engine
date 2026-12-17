@@ -1,4 +1,4 @@
-//! GameRules and entity lifecycle example that draws a rotating mesh asset.
+//! GameRules and entity lifecycle example that submits draws for a rotating mesh.
 
 use pulsar_sdk::prelude::*;
 
@@ -27,7 +27,6 @@ impl TickGameRules for TriangleRules {
             return;
         }
 
-        // Center the rotation in the clip depth range with the current identity projection.
         let transform = Transform {
             translation: Vec3::new(0.0, 0.0, 0.5),
             ..Transform::IDENTITY

@@ -25,10 +25,11 @@ pub struct MeshHandle {
     generation: u64,
 }
 
-/// Draws an indexed mesh with a model transform.
+/// Draws an indexed mesh with a mesh-local-to-world model transform.
 #[derive(Clone, Copy, Debug)]
 pub struct DrawCommand {
     pub mesh: MeshHandle,
+    /// Finite matrix mapping mesh-local positions to world space.
     pub model: Mat4,
 }
 

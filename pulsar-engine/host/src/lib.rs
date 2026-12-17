@@ -115,10 +115,9 @@ impl RunningApplication {
         self.module.run_frame(&mut self.runtime)?;
         self.runtime.resize(size.width, size.height);
         let before_present = || self.window.pre_present_notify();
-        let rendered = match self.module.frame_draws() {
-            Some(draws) => self.runtime.render_frame_with_draws(draws, before_present),
-            None => self.runtime.render_frame(before_present),
-        };
+        let rendered = self
+            .runtime
+            .render_frame(None, self.module.frame_draws(), before_present);
         self.module.finish_frame(&mut self.runtime);
         rendered?;
         self.window.request_redraw();

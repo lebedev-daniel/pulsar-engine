@@ -3,18 +3,20 @@
 mod geometry;
 mod mesh;
 mod mesh_pipeline;
+mod view;
 
 use std::error::Error;
 use std::fmt::Debug;
 use std::sync::{Arc, mpsc};
 
-pub use glam::Mat4;
+pub use glam::{Mat4, Quat, Vec3};
 pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use self::geometry::GeometryStore;
 use self::mesh::Meshes;
 pub use self::mesh::{DrawCommand, GeometryVertex, MeshHandle};
 use self::mesh_pipeline::MeshPipeline;
+pub use self::view::{Projection, RenderView};
 
 type RenderError = Box<dyn Error + Send + Sync>;
 
@@ -101,30 +103,17 @@ impl Renderer {
         }
     }
 
-    /// Clears the surface and notifies the caller before presentation.
-    pub fn render_frame(&mut self, before_present: impl FnMut()) -> Result<(), RenderError> {
-        self.render_frame_with_draws(&[], before_present)
-    }
-
-    /// Clears the surface and renders the supplied draws in slice order.
+    /// Presents a frame and notifies the caller immediately before presentation.
     ///
-    /// Each model matrix must be finite and transforms mesh-local positions
-    /// directly to clip space. Invalid mesh handles or matrices fail the frame.
-    /// The Renderer borrows the draws for this call and invokes the notification
-    /// immediately before presentation.
-    pub fn render_frame_with_draws(
+    /// With a valid view, draws use finite mesh-local-to-world model matrices.
+    /// An absent or invalid view skips scene draws and presents a cleared surface.
+    /// An invalid view also produces a diagnostic.
+    pub fn render_frame(
         &mut self,
+        view: Option<&RenderView>,
         draws: &[DrawCommand],
         mut before_present: impl FnMut(),
     ) -> Result<(), RenderError> {
-        for draw in draws {
-            self.meshes
-                .allocation(draw.mesh)
-                .ok_or("Draw references an invalid mesh handle")?;
-            if !draw.model.is_finite() {
-                return Err("Draw model matrix must be finite".into());
-            }
-        }
         if self.size.0 == 0 || self.size.1 == 0 {
             return Ok(());
         }
@@ -137,7 +126,7 @@ impl Renderer {
         // An event-driven host may not get another redraw after a transient failure.
         // Try once more without starting a redraw loop.
         for attempt in 0..2 {
-            let frame = self.draw_frame(draws, &mut before_present);
+            let frame = self.draw_frame(view, draws, &mut before_present);
             let device_lost = self.gpu.device_lost.try_recv().ok();
             let surface_lost = matches!(frame, Ok(Frame::SurfaceLost));
 
@@ -165,6 +154,18 @@ impl Renderer {
             self.recover_gpu()?;
         }
 
+        Ok(())
+    }
+
+    fn validate_draws(&self, draws: &[DrawCommand]) -> Result<(), RenderError> {
+        for draw in draws {
+            self.meshes
+                .allocation(draw.mesh)
+                .ok_or("Draw references an invalid mesh handle")?;
+            if !draw.model.is_finite() {
+                return Err("Draw model matrix must be finite".into());
+            }
+        }
         Ok(())
     }
 
@@ -200,6 +201,7 @@ impl Renderer {
 
     fn draw_frame(
         &mut self,
+        render_view: Option<&RenderView>,
         draws: &[DrawCommand],
         before_present: impl FnOnce(),
     ) -> Result<Frame, RenderError> {
@@ -238,15 +240,27 @@ impl Renderer {
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mesh_pipeline = if draws.is_empty() {
-            None
+        let mesh_pipeline = if let Some(render_view) = render_view {
+            let viewport = texture.texture.size();
+            match view::view_projection(render_view, viewport.width, viewport.height) {
+                Ok(view_projection) if !draws.is_empty() => {
+                    self.validate_draws(draws)?;
+                    Some(self.gpu.mesh_pipeline.prepare(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        texture.texture.format(),
+                        draws,
+                        view_projection,
+                    )?)
+                }
+                Ok(_) => None,
+                Err(reason) => {
+                    log::warn!(target: LOG_TARGET, "Skipping scene rendering for an invalid RenderView ({reason})");
+                    None
+                }
+            }
         } else {
-            Some(self.gpu.mesh_pipeline.prepare(
-                &self.gpu.device,
-                &self.gpu.queue,
-                texture.texture.format(),
-                draws,
-            )?)
+            None
         };
         let mut encoder = self
             .gpu
@@ -268,9 +282,10 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            if let Some((pipeline, models)) = mesh_pipeline {
-                pass.set_pipeline(pipeline);
-                pass.set_vertex_buffer(1, models.slice(..));
+            if let Some(mesh_pipeline) = mesh_pipeline {
+                pass.set_pipeline(mesh_pipeline.pipeline);
+                pass.set_bind_group(0, mesh_pipeline.view_bind_group, &[]);
+                pass.set_vertex_buffer(1, mesh_pipeline.models.slice(..));
                 for (instance, draw) in (0..).zip(draws) {
                     let mesh = self
                         .meshes
