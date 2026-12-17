@@ -10,13 +10,13 @@ use std::fmt::Debug;
 use std::sync::{Arc, mpsc};
 
 pub use glam::{Mat4, Quat, Vec3};
+pub use pulsar_api::view::{Projection, RenderView};
 pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use self::geometry::GeometryStore;
 use self::mesh::Meshes;
 pub use self::mesh::{DrawCommand, GeometryVertex, MeshHandle};
 use self::mesh_pipeline::MeshPipeline;
-pub use self::view::{Projection, RenderView};
 
 type RenderError = Box<dyn Error + Send + Sync>;
 

@@ -14,26 +14,29 @@
 //! to run World-wide behavior, including creating the first entities.
 
 mod abi;
+mod camera;
 mod catalog;
 mod gameplay;
 mod services;
 mod session;
 
+pub use camera::Camera;
 pub use gameplay::{
     CommandError, Entity, EntityBehavior, EntityId, EntityTypeId, GameRules, GameRulesBehavior,
     GameRulesTypeId, InitContext, InitError, MapEntityId, MapId, Quat, TickContext, TickEntity,
     TickGameRules, Transform, Vec3, World,
 };
+pub use pulsar_api::view::{Projection, RenderView};
 pub use pulsar_sdk_macros::{Entity, GameRules};
 pub use services::{DiagnosticLevel, MeshError, MeshHandle, ServiceError, Services};
 
 /// Types and derives used by Game Module gameplay code.
 pub mod prelude {
     pub use crate::{
-        CommandError, DiagnosticLevel, Entity, EntityBehavior, EntityId, EntityTypeId, GameRules,
-        GameRulesBehavior, GameRulesTypeId, InitContext, InitError, MapEntityId, MapId, MeshError,
-        MeshHandle, Quat, ServiceError, Services, TickContext, TickEntity, TickGameRules,
-        Transform, Vec3, World,
+        Camera, CommandError, DiagnosticLevel, Entity, EntityBehavior, EntityId, EntityTypeId,
+        GameRules, GameRulesBehavior, GameRulesTypeId, InitContext, InitError, MapEntityId, MapId,
+        MeshError, MeshHandle, Projection, Quat, RenderView, ServiceError, Services, TickContext,
+        TickEntity, TickGameRules, Transform, Vec3, World,
     };
 }
 

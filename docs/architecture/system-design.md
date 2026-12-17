@@ -90,7 +90,7 @@ the Runtime directly.
 
 | Package | Directory | Responsibility |
 | --- | --- | --- |
-| `pulsar-api` | `pulsar-engine/api` | Defines the versioned C ABI between the Engine Host and a Game Module. |
+| `pulsar-api` | `pulsar-engine/api` | Defines the versioned C ABI and owns native view values shared by the SDK and Renderer. |
 | `pulsar-host` | `pulsar-engine/host` | Owns the window and event loop, manages the Runtime and Game Module lifecycle, and adapts ABI 1.2 mesh services to the Runtime. |
 | `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resource loading, mesh claims, frame execution, and shutdown. |
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns graphics device and surface state, mesh data, and GPU geometry. Accepts mesh draws and records, submits, and presents frames. |
@@ -102,10 +102,11 @@ The root workspace shares package metadata, dependency versions, a lockfile,
 and the `target/` directory. Engine library dependencies flow from
 `pulsar-host` through `pulsar-runtime` to `pulsar-renderer`. The Host uses
 `winit` for the event loop and `libloading` to open the Game Module. Both the
-Host and SDK depend on `pulsar-api` for the ABI contract. Rendering uses
-`wgpu` and `raw-window-handle` and takes `glam` model matrices in its native
-Rust interface. It uses `pollster` to wait for adapter and device requests
-during native initialization.
+Host and SDK depend on `pulsar-api` for the ABI contract. The SDK and
+Renderer also consume its optional native view types, which depend only on
+`glam`. Rendering uses `wgpu` and `raw-window-handle` and takes `glam` model
+matrices in its native Rust interface. It uses `pollster` to wait for adapter
+and device requests during native initialization.
 
 The `triangle-example` package is the default workspace member and the sole
 Pulsar application in the workspace. Its Cargo package metadata points to
@@ -172,7 +173,7 @@ frame execution, and consuming shutdown. ABI 1.1 adds the optional
 defines an optional mesh services extension on the Host table and reuses
 the ABI 1.1 lifecycle table layout. Runtime subsystems expose native Rust
 interfaces to the Host and keep their implementation types private. The
-API crate is an internal dependency of the boundary adapters. The
+ABI declarations are internal to the boundary adapters. The
 [ABI declarations and contracts](../../pulsar-engine/api/src/lib.rs) specify
 the signatures, ownership rules, and status values.
 
@@ -248,6 +249,14 @@ translates synchronous diagnostic and mesh results into Rust errors. The
 prelude exports `MeshHandle` and `MeshError` for gameplay code. Catalog
 discovery reads the linked registrations before initialization or after
 certified shutdown.
+
+`Camera` is an SDK value that gameplay objects can own through composition.
+It combines a local offset and rotation with an owner's world translation
+and rotation, and carries its projection into the resulting `RenderView`.
+Owner scale has no effect on the view. Invalid rotations produce an invalid
+view for the Renderer to diagnose. The planned GameRules integration gives
+the rules authority over the game's view, which they can obtain from a
+camera or construct directly.
 
 The SDK provides the module-side registry, World construction, entity
 storage, and lifecycle dispatch for entities and default GameRules. The
@@ -786,7 +795,9 @@ responsibilities of each technology.
 
 The Runtime supplies an optional `RenderView` and a borrowed slice of scene
 draws to the Renderer. Standalone tools can supply views from their own
-viewports. A `RenderView` contains a world-space origin, quaternion
+viewports. `RenderView` and `Projection` are shared native Rust values.
+View data crossing the Game Module boundary requires a representation in the
+versioned C ABI. A `RenderView` contains a world-space origin, quaternion
 orientation, and perspective or orthographic projection. Perspective uses a
 vertical field of view in radians. Orthographic uses a vertical extent in
 world units. Both specify near and far planes. The engine uses right-handed

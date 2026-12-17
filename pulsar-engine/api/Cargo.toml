@@ -2,3 +2,9 @@
 name = "pulsar-api"
 version.workspace = true
 edition.workspace = true
+
+[features]
+render-view = ["dep:glam"]
+
+[dependencies]
+glam = { workspace = true, optional = true }

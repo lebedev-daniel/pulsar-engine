@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-glam.workspace = true
+glam = { workspace = true, features = ["f64"] }
 linkme.workspace = true
-pulsar-api = { path = "../pulsar-engine/api" }
+pulsar-api = { path = "../pulsar-engine/api", features = ["render-view"] }
 pulsar-sdk-macros = { path = "macros" }
 serde.workspace = true
 serde_json.workspace = true

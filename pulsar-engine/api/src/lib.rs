@@ -135,6 +135,9 @@
 
 #![no_std]
 
+#[cfg(feature = "render-view")]
+pub mod view;
+
 use core::ffi::c_void;
 
 /// Major version selected by the Game Module entry point.
