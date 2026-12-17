@@ -58,13 +58,13 @@ application root. The staged Launcher is `launcher` on Linux or
 the Host loads the module from `bin/game.so` or `bin/game.dll`.
 
 Use `cargo pulsar --help` for command options and the
-[CLI workflow](docs/architecture/system-design.md#pulsar-cli-and-application-layout)
+[CLI workflow](docs/architecture/application-layout-and-cli.md#standard-developer-workflow)
 for workspace discovery, split packages, and staging paths.
 
 ## Documentation
 
-- [System design](docs/architecture/system-design.md) covers the engine, Game
-  Module, SDK, CLI, and planned development tools.
+- [System design](docs/architecture/system-design.md) describes the engine
+  boundaries and points to the contracts for each area of work.
 - [Rust coding standards](docs/code-standards/rust.md) explain ownership,
   borrowing, and resource lifetimes.
 - [AI agent instructions](AGENTS.md) define the human approval process for

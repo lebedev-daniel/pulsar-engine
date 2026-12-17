@@ -5,12 +5,16 @@ The human developer has final authority over architecture and implementation.
 
 ## Before proposing changes
 
-Read and follow the technical documentation in [docs/](docs/).
-
-- Apply the [Rust coding standards](docs/code-standards/rust.md) and any other
-  applicable standards in [docs/code-standards/](docs/code-standards/).
-- Follow the decisions in [System design](docs/architecture/system-design.md)
-  and relevant documents in [docs/architecture/](docs/architecture/).
+- Always read [System design](docs/architecture/system-design.md) for the
+  architectural overview and documentation index.
+- Use the index to read the subsystem documents relevant to the task. Follow
+  their references when the task crosses subsystem boundaries. Load the
+  documentation tree selectively.
+- Read and apply the [Rust coding standards](docs/code-standards/rust.md)
+  and any other applicable standards in [docs/code-standards/](docs/code-standards/).
+- Treat all documented architectural requirements as binding regardless of
+  their location. Keep affected documentation synchronized with approved
+  architectural and implementation changes.
 - Write documentation in English and use the terminology established in these
   documents.
 
