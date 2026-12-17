@@ -3,10 +3,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use glam::{Mat4, Quat, Vec4};
 use pulsar_api::{self as abi, ReportDiagnosticFn, Utf8View};
-
-use crate::Transform;
 
 /// Severity of a diagnostic reported to the Engine Host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,11 +63,13 @@ impl fmt::Display for ServiceError {
 
 impl std::error::Error for ServiceError {}
 
-/// A claim on a mesh held by this Game Module instance.
+/// One owned claim on a mesh held by this Game Module instance.
 ///
-/// Copies identify the same claim. Releasing it invalidates all copies.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct MeshHandle(abi::MeshHandle);
+/// Each successful load issues a distinct claim, even when the asset is shared.
+/// Move the handle to transfer release responsibility, or borrow it for draws.
+/// Dropping an unassigned handle leaves the claim for certified instance cleanup.
+#[must_use = "assign the mesh to an entity or release the claim when finished"]
+pub struct MeshHandle(pub(crate) abi::MeshHandle);
 
 impl fmt::Debug for MeshHandle {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -132,7 +131,6 @@ impl std::error::Error for MeshError {}
 pub(crate) struct MeshCallbacks {
     pub(crate) load_mesh: abi::LoadMeshFn,
     pub(crate) release_mesh: abi::ReleaseMeshFn,
-    pub(crate) submit_draw: abi::SubmitDrawFn,
 }
 
 /// Exclusive access to Engine Host services for the active lifecycle call.
@@ -205,7 +203,7 @@ impl<'call> Services<'call> {
         }
     }
 
-    /// Acquires a mesh claim by logical asset path during initialization or a frame.
+    /// Acquires a mesh claim by logical asset path during initialization or simulation.
     ///
     /// Each successful load acquires a claim, including repeated loads of the
     /// same path. Release it explicitly when finished or leave it for the Host
@@ -224,42 +222,18 @@ impl<'call> Services<'call> {
         Ok(MeshHandle(handle))
     }
 
-    /// Releases a mesh claim during initialization or a frame.
+    /// Releases a mesh claim during initialization or simulation.
     ///
-    /// Success invalidates all copies of the handle. Draws already accepted
-    /// for the current frame stay valid through rendering.
-    pub fn release_mesh(&mut self, handle: MeshHandle) -> Result<(), MeshError> {
-        let mesh = self.mesh.ok_or(MeshError::Unavailable)?;
-        // SAFETY: The Host lent the context and callback for this lifecycle
-        // call. The Host validates the returned handle before resolving it.
-        mesh_result(unsafe { (mesh.release_mesh)(self.context.as_ptr(), handle.0) })
-    }
-
-    /// Submits one draw with the supplied model transform during a frame.
-    ///
-    /// The SDK normalizes the quaternion and sends a finite column-major
-    /// mesh-local-to-world matrix to the Host for the current frame.
-    pub fn draw_mesh(&mut self, handle: MeshHandle, transform: Transform) -> Result<(), MeshError> {
-        let mesh = self.mesh.ok_or(MeshError::Unavailable)?;
-        let rotation = Vec4::from(transform.rotation)
-            .try_normalize()
-            .filter(|rotation| rotation.is_normalized())
-            .ok_or(MeshError::InvalidTransform)?;
-        let model = Mat4::from_scale_rotation_translation(
-            transform.scale,
-            Quat::from_vec4(rotation),
-            transform.translation,
-        );
-        if !model.is_finite() {
-            return Err(MeshError::InvalidTransform);
-        }
-        let draw = abi::MeshDraw {
-            mesh: handle.0,
-            model: model.to_cols_array(),
+    /// Success consumes the handle and invalidates its ABI claim. Failure returns
+    /// the handle and the error so the caller can retry.
+    pub fn release_mesh(&mut self, handle: MeshHandle) -> Result<(), (MeshHandle, MeshError)> {
+        let Some(mesh) = self.mesh else {
+            return Err((handle, MeshError::Unavailable));
         };
-        // SAFETY: The Host lent the context and callback for this lifecycle
-        // call. The draw is passed by value and contains a finite matrix.
-        mesh_result(unsafe { (mesh.submit_draw)(self.context.as_ptr(), draw) })
+        // SAFETY: The Host lent this context and callback for the active call
+        // and validates the handle before resolving it.
+        let status = unsafe { (mesh.release_mesh)(self.context.as_ptr(), handle.0) };
+        mesh_result(status).map_err(|error| (handle, error))
     }
 }
 
@@ -270,7 +244,7 @@ fn utf8_view(text: &str) -> Option<Utf8View> {
     })
 }
 
-fn mesh_result(status: abi::Status) -> Result<(), MeshError> {
+pub(crate) fn mesh_result(status: abi::Status) -> Result<(), MeshError> {
     match status {
         abi::OK => Ok(()),
         abi::INVALID_ARGUMENT => Err(MeshError::InvalidArgument),

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use pulsar_api::FrameInfo;
+use pulsar_api::{FrameInfo, MeshDraw, Status};
 
 use crate::gameplay::registry::{GameRulesInstance, Registry};
 use crate::{DiagnosticLevel, RenderView, Services, ViewContext, World};
@@ -21,7 +21,10 @@ impl From<FrameInfo> for FrameTiming {
     }
 }
 
-pub(crate) struct InvalidFrameTiming;
+pub(crate) enum FrameError {
+    InvalidTiming,
+    MeshRelease,
+}
 
 pub(crate) struct ModuleSession {
     world: World,
@@ -73,7 +76,7 @@ impl ModuleSession {
         &mut self,
         frame: FrameTiming,
         services: &mut Services<'_>,
-    ) -> Result<(), InvalidFrameTiming> {
+    ) -> Result<(), FrameError> {
         let valid = match &self.last_frame {
             None => frame.frame_index == 0 && frame.delta.is_zero(),
             Some(previous) => {
@@ -82,16 +85,24 @@ impl ModuleSession {
             }
         };
         if !valid {
-            return Err(InvalidFrameTiming);
+            return Err(FrameError::InvalidTiming);
         }
 
-        self.world.step(
+        let step = self.world.step(
             &self.registry,
             self.game_rules.as_mut(),
             frame.frame_index,
             frame.delta,
             services,
         );
+        if let Err(error) = step {
+            let _ = services.report(
+                DiagnosticLevel::Error,
+                module_path!(),
+                &format!("Could not release an entity mesh claim: {error}"),
+            );
+            return Err(FrameError::MeshRelease);
+        }
         self.last_frame = Some(frame);
         Ok(())
     }
@@ -100,6 +111,10 @@ impl ModuleSession {
         let game_rules = self.game_rules.as_ref()?;
         let context = ViewContext { world: &self.world };
         (game_rules.registration.render_view)(game_rules.value.as_ref(), &context)
+    }
+
+    pub(crate) fn collect_draws(&self, submit: &mut dyn FnMut(MeshDraw) -> Status) {
+        self.world.collect_draws(submit);
     }
 
     pub(crate) fn cleanup_uncertain(&self) -> bool {

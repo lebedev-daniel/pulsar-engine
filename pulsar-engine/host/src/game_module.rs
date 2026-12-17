@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::io;
-use std::mem::{self, size_of};
+use std::mem::{self, offset_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{self, Path, PathBuf};
 use std::ptr::{self, NonNull};
@@ -9,9 +9,10 @@ use std::time::Instant;
 
 use libloading::Library;
 use pulsar_api::{
-    self as abi, AbiVersion, DiagnosticLevel, EngineServices, EngineServicesV2_0, FrameInfo,
-    GameModuleApi, GameModuleDescriptor, GameModuleEntryFn, InitializeFn, MeshDraw, MeshHandle,
-    RenderViewFn, RenderViewOutput, RunFrameFn, ShutdownFn, Status, TableHeader, Utf8View,
+    self as abi, AbiVersion, CollectDrawsFn, DiagnosticLevel, EngineServices, EngineServicesV3_0,
+    FrameInfo, GameModuleApi, GameModuleDescriptor, GameModuleEntryFn, InitializeFn, MeshDraw,
+    MeshHandle, RenderViewFn, RenderViewOutput, RunFrameFn, ShutdownFn, Status, TableHeader,
+    Utf8View,
 };
 use pulsar_runtime::{
     DrawCommand, EngineRuntime, Mat4, MeshHandle as RuntimeMeshHandle, Projection, Quat,
@@ -36,6 +37,7 @@ struct Lifecycle {
     run_frame: RunFrameFn,
     shutdown: ShutdownFn,
     render_view: RenderViewFn,
+    collect_draws: CollectDrawsFn,
 }
 
 enum InstanceState {
@@ -72,11 +74,11 @@ impl GameModule {
                 path.display()
             ))
         })?;
-        // SAFETY: This symbol is reserved for the declared major-2 ABI entry.
+        // SAFETY: This symbol is reserved for the declared major-3 ABI entry.
         let entry = unsafe { library.get::<GameModuleEntryFn>(abi::GAME_MODULE_ENTRY_SYMBOL) }
             .map_err(|error| {
                 io::Error::other(format!(
-                    "Could not find pulsar_game_module_v2 in {}: {error}",
+                    "Could not find pulsar_game_module_v3 in {}: {error}",
                     path.display()
                 ))
             })?;
@@ -199,7 +201,7 @@ impl GameModule {
             delta_ns,
         };
         let run_frame = self.lifecycle.run_frame;
-        self.services.draws.clear();
+        debug_assert!(self.services.draws.is_empty());
         let status = self
             .services
             .call(LifecycleCall::Frame, runtime, |services, context| {
@@ -210,6 +212,7 @@ impl GameModule {
         match status {
             abi::OK => {
                 instance.last_frame = Some((frame_index, elapsed_ns));
+                self.services.release_pending(runtime);
                 Ok(())
             }
             abi::INVALID_ARGUMENT | abi::FAILED | abi::PANICKED => {
@@ -282,9 +285,52 @@ impl GameModule {
         &self.services.draws
     }
 
-    pub(crate) fn finish_frame(&mut self, runtime: &mut EngineRuntime) {
+    pub(crate) fn collect_draws(&mut self) -> Result<(), HostError> {
+        let InstanceState::Live(instance) = &self.instance else {
+            return Err(io::Error::other("Game Module instance is unavailable").into());
+        };
         self.services.draws.clear();
-        self.services.release_pending(runtime);
+        self.services.draw_status = Some(abi::OK);
+        // SAFETY: The module and its original live token are available for the
+        // serialized call. Only the frame sink can use the lent context.
+        let status = unsafe {
+            (self.lifecycle.collect_draws)(
+                instance.token.as_ptr(),
+                ptr::from_mut(self.services.as_mut()).cast(),
+                Some(collect_mesh),
+            )
+        };
+        let draw_status = self.services.draw_status.take().expect("active draw sink");
+        let status = if status == abi::OK {
+            draw_status
+        } else {
+            status
+        };
+        match status {
+            abi::OK => Ok(()),
+            abi::INVALID_ARGUMENT | abi::FAILED | abi::PANICKED => {
+                self.services.draws.clear();
+                Err(lifecycle_error(
+                    &self.path,
+                    "collect draws from",
+                    status,
+                    true,
+                ))
+            }
+            _ => {
+                self.instance = InstanceState::CleanupUnverified;
+                Err(lifecycle_error(
+                    &self.path,
+                    "collect draws from",
+                    status,
+                    false,
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn finish_frame(&mut self) {
+        self.services.draws.clear();
     }
 
     pub(crate) fn shutdown(&mut self, runtime: &mut EngineRuntime) -> Result<(), HostError> {
@@ -341,18 +387,21 @@ impl Lifecycle {
         if header.version != descriptor.version {
             return Err("lifecycle header version differs from the negotiated version");
         }
-        if (header.byte_size as usize) < size_of::<GameModuleApi>() || !table.is_aligned() {
+        if (header.byte_size as usize) < offset_of!(GameModuleApi, describe_gameplay)
+            || !table.is_aligned()
+        {
             return Err("required lifecycle prefix is too small or misaligned");
         }
 
         // SAFETY: The validated table covers all required slots. Copy
         // only the required fields through the original raw pointer.
-        let (initialize, run_frame, shutdown, render_view) = unsafe {
+        let (initialize, run_frame, shutdown, render_view, collect_draws) = unsafe {
             (
                 (*table).initialize,
                 (*table).run_frame,
                 (*table).shutdown,
                 (*table).render_view,
+                (*table).collect_draws,
             )
         };
         Ok(Self {
@@ -360,14 +409,15 @@ impl Lifecycle {
             run_frame: run_frame.ok_or("missing run_frame callback")?,
             shutdown: shutdown.ok_or("missing shutdown callback")?,
             render_view: render_view.ok_or("missing render_view callback")?,
+            collect_draws: collect_draws.ok_or("missing collect_draws callback")?,
         })
     }
 }
 
-static SERVICES: EngineServicesV2_0 = EngineServicesV2_0 {
+static SERVICES: EngineServicesV3_0 = EngineServicesV3_0 {
     base: EngineServices {
         header: TableHeader {
-            byte_size: size_of::<EngineServicesV2_0>() as u32,
+            byte_size: size_of::<EngineServicesV3_0>() as u32,
             version: AbiVersion {
                 major: abi::ABI_MAJOR,
                 minor: abi::ABI_MIN_MINOR,
@@ -378,7 +428,6 @@ static SERVICES: EngineServicesV2_0 = EngineServicesV2_0 {
     },
     load_mesh: Some(load_mesh),
     release_mesh: Some(release_mesh),
-    submit_draw: Some(submit_draw),
 };
 
 enum LifecycleCall {
@@ -404,6 +453,8 @@ struct HostServices {
     claims: Vec<MeshClaim>,
     free_slots: Vec<u32>,
     draws: Vec<DrawCommand>,
+    // None outside extraction. A fatal sink failure invalidates the frame.
+    draw_status: Option<Status>,
     pending_releases: Vec<RuntimeMeshHandle>,
 }
 
@@ -416,6 +467,7 @@ impl HostServices {
             claims: Vec::new(),
             free_slots: Vec::new(),
             draws: Vec::new(),
+            draw_status: None,
             pending_releases: Vec::new(),
         }
     }
@@ -484,8 +536,8 @@ impl HostServices {
             self.free_slots.try_reserve(1).map_err(|_| abi::FAILED)?;
         }
 
-        // Invalidate the handle now and retain its Runtime claim until any
-        // accepted draws have been consumed or discarded.
+        // Invalidate the handle now and release its Runtime claim when the
+        // current lifecycle call completes successfully or cleanup is certified.
         self.pending_releases.push(mesh);
         let claim = &mut self.claims[handle.slot as usize];
         claim.mesh = None;
@@ -580,32 +632,36 @@ unsafe extern "C" fn release_mesh(context: *mut c_void, handle: MeshHandle) -> S
 }
 
 /// # Safety
-/// The module uses the context lent for this lifecycle call on the main thread.
-unsafe extern "C" fn submit_draw(context: *mut c_void, draw: MeshDraw) -> Status {
-    // SAFETY: The module supplies its lent context and serializes service calls.
-    unsafe {
-        with_mesh_services(context, |services, _| {
-            if !matches!(
-                services.active_call,
-                Some(ActiveCall {
-                    kind: LifecycleCall::Frame,
-                    ..
-                })
-            ) {
-                return Err(abi::INVALID_ARGUMENT);
-            }
-            let mesh = services
-                .resolve_mesh(draw.mesh)
-                .ok_or(abi::INVALID_ARGUMENT)?;
-            let model = Mat4::from_cols_array(&draw.model);
-            if !model.is_finite() {
-                return Err(abi::INVALID_ARGUMENT);
-            }
-            services.draws.try_reserve(1).map_err(|_| abi::FAILED)?;
-            services.draws.push(DrawCommand { mesh, model });
-            Ok(())
-        })
+/// The module supplies the context lent to `collect_draws` and serializes
+/// all sink calls on the main thread while that context is live.
+unsafe extern "C" fn collect_mesh(context: *mut c_void, draw: MeshDraw) -> Status {
+    let services = context.cast::<HostServices>();
+    if services.is_null() || !services.is_aligned() {
+        return abi::INVALID_ARGUMENT;
     }
+    // SAFETY: The Host lent the boxed context exclusively for extraction.
+    let services = unsafe { &mut *services };
+    match services.draw_status {
+        Some(abi::OK) => {}
+        Some(status) => return status,
+        None => return abi::INVALID_ARGUMENT,
+    }
+    let status = contain_service_unwind(|| {
+        let mesh = services
+            .resolve_mesh(draw.mesh)
+            .ok_or(abi::INVALID_ARGUMENT)?;
+        let model = Mat4::from_cols_array(&draw.model);
+        if !model.is_finite() {
+            return Err(abi::INVALID_ARGUMENT);
+        }
+        services.draws.try_reserve(1).map_err(|_| abi::FAILED)?;
+        services.draws.push(DrawCommand { mesh, model });
+        Ok(())
+    });
+    if matches!(status, abi::FAILED | abi::PANICKED) {
+        services.draw_status = Some(status);
+    }
+    status
 }
 
 /// # Safety

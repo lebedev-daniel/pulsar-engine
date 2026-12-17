@@ -5,15 +5,15 @@ use std::ptr::{self, NonNull};
 
 use pulsar_api::{
     ABI_MAJOR, ABI_MIN_MINOR, AbiVersion, BUFFER_TOO_SMALL, CAPABILITY_DESCRIBE_GAMEPLAY,
-    CAPABILITY_MESH_SERVICES, CLEANUP_INCOMPLETE, CatalogDiagnosticBuffer, EngineServices,
-    EngineServicesV2_0, FAILED, FrameInfo, GameModuleApi, GameModuleDescriptor, INCOMPATIBLE_ABI,
-    INVALID_ARGUMENT, OK, PANICKED, RenderViewOutput, ReportDiagnosticFn, Status, TableHeader,
-    VIEW_ORTHOGRAPHIC, VIEW_PERSPECTIVE,
+    CAPABILITY_MESH_SERVICES, CLEANUP_INCOMPLETE, CatalogDiagnosticBuffer, CollectMeshFn,
+    EngineServices, EngineServicesV3_0, FAILED, FrameInfo, GameModuleApi, GameModuleDescriptor,
+    INCOMPATIBLE_ABI, INVALID_ARGUMENT, OK, PANICKED, RenderViewOutput, ReportDiagnosticFn, Status,
+    TableHeader, VIEW_ORTHOGRAPHIC, VIEW_PERSPECTIVE,
 };
 
 use crate::catalog::{self, MAX_BUFFER_SIZE};
 use crate::services::{MeshCallbacks, Services};
-use crate::session::ModuleSession;
+use crate::session::{FrameError, ModuleSession};
 use crate::{Projection, RenderView};
 
 static LIFECYCLE: GameModuleApi = GameModuleApi {
@@ -29,16 +29,17 @@ static LIFECYCLE: GameModuleApi = GameModuleApi {
     run_frame: Some(run_frame),
     shutdown: Some(shutdown),
     render_view: Some(render_view),
+    collect_draws: Some(collect_draws),
     describe_gameplay: Some(describe_gameplay),
 };
 
-/// Negotiates and writes the descriptor for a Game Module ABI major 2 export.
+/// Negotiates and writes the descriptor for a Game Module ABI major 3 export.
 ///
 /// # Safety
 /// If the output pointer is non-null and aligned and its advertised capacity
 /// covers the descriptor, it must point to an exclusively writable buffer with
 /// that capacity.
-pub unsafe fn discover_v2(
+pub unsafe fn discover_v3(
     min_minor: u32,
     max_minor: u32,
     out_descriptor: *mut GameModuleDescriptor,
@@ -225,7 +226,10 @@ unsafe extern "C" fn run_frame(
             };
             dispatch
                 .map_err(|_| INVALID_ARGUMENT)?
-                .map_err(|_| INVALID_ARGUMENT)
+                .map_err(|error| match error {
+                    FrameError::InvalidTiming => INVALID_ARGUMENT,
+                    FrameError::MeshRelease => FAILED,
+                })
         }),
     );
     if session.cleanup_uncertain() {
@@ -267,6 +271,42 @@ unsafe extern "C" fn render_view(state: *const c_void, out_view: *mut RenderView
         }
         Err(status) => status,
     }
+}
+
+/// # Safety
+/// The Host supplies the live session token and a synchronous frame sink
+/// under `CollectDrawsFn`'s contract. Calls are serialized without reentry.
+unsafe extern "C" fn collect_draws(
+    state: *const c_void,
+    sink_context: *mut c_void,
+    sink: Option<CollectMeshFn>,
+) -> Status {
+    let session = state.cast::<ModuleSession>();
+    if session.is_null() || !session.is_aligned() {
+        return CLEANUP_INCOMPLETE;
+    }
+    let Some(sink) = sink.filter(|_| !sink_context.is_null()) else {
+        return INVALID_ARGUMENT;
+    };
+
+    // SAFETY: The Host lends the original live token for this serialized call.
+    let session = unsafe { &*session };
+    if session.cleanup_uncertain() {
+        return CLEANUP_INCOMPLETE;
+    }
+    contain_unwind(
+        PANICKED,
+        AssertUnwindSafe(|| {
+            session.collect_draws(&mut |draw| {
+                // SAFETY: The Host lends the sink and context synchronously
+                // for this call. The mesh instance crosses the ABI by value.
+                unsafe { sink(sink_context, draw) }
+            });
+            Ok(())
+        }),
+    )
+    .err()
+    .unwrap_or(OK)
 }
 
 fn encode_view(view: RenderView) -> RenderViewOutput {
@@ -379,24 +419,19 @@ unsafe fn with_services<R>(
         )
     }?;
     let mesh = if header.capabilities & CAPABILITY_MESH_SERVICES != 0 {
-        // SAFETY: The Host advertises all three mesh fields.
+        // SAFETY: The Host advertises both mesh fields.
         // Each read checks the advertised bounds, alignment, and pointer.
         Some(unsafe {
             MeshCallbacks {
                 load_mesh: read_service_slot(
                     services,
                     byte_size,
-                    offset_of!(EngineServicesV2_0, load_mesh),
+                    offset_of!(EngineServicesV3_0, load_mesh),
                 )?,
                 release_mesh: read_service_slot(
                     services,
                     byte_size,
-                    offset_of!(EngineServicesV2_0, release_mesh),
-                )?,
-                submit_draw: read_service_slot(
-                    services,
-                    byte_size,
-                    offset_of!(EngineServicesV2_0, submit_draw),
+                    offset_of!(EngineServicesV3_0, release_mesh),
                 )?,
             }
         })

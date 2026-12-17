@@ -7,7 +7,7 @@ pub(crate) mod registry;
 mod world;
 
 pub use glam::{Quat, Vec3};
-pub use world::{CommandError, EntityId, InitContext, TickContext, World};
+pub use world::{CommandError, DrawContext, EntityId, InitContext, TickContext, World};
 
 /// Persistent identity of a registered entity type.
 #[repr(transparent)]
@@ -68,10 +68,21 @@ pub trait GameRules: 'static {
     const TYPE_ID: GameRulesTypeId;
 }
 
-/// Initialization behavior for an entity.
+/// Initialization and rendering behavior for an entity.
 pub trait EntityBehavior: Entity {
     fn init(&mut self, _ctx: &mut InitContext<'_>) -> Result<(), InitError> {
         Ok(())
+    }
+
+    /// Collects render instances from committed state for the current frame.
+    ///
+    /// The default collects the assigned mesh, if present, with the entity's
+    /// world transform and skips invalid instances. An override may call
+    /// `ctx.draw_assigned_mesh()` and collect additional instances. Draw
+    /// callbacks must leave simulation state intact, including state accessible
+    /// through interior mutability.
+    fn draw(&self, ctx: &mut DrawContext<'_>) {
+        let _ = ctx.draw_assigned_mesh();
     }
 }
 

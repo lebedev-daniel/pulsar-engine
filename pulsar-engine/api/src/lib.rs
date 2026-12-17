@@ -10,7 +10,7 @@
 //!
 //! The Host looks up the entry point named by [`GAME_MODULE_ENTRY_SYMBOL`].
 //! [`GameModuleEntryFn`] negotiates the highest shared minor version within
-//! major 2 and returns a [`GameModuleDescriptor`]. The Host validates the
+//! major 3 and returns a [`GameModuleDescriptor`]. The Host validates the
 //! descriptor and lifecycle table before initialization. The module validates
 //! [`EngineServices`] for the same version before creating an instance.
 //!
@@ -56,41 +56,48 @@
 //!
 //! # Mesh services
 //!
-//! A Host may advertise [`CAPABILITY_MESH_SERVICES`] and append all three
-//! slots in [`EngineServicesV2_0`]. The module checks the negotiated version,
+//! A Host may advertise [`CAPABILITY_MESH_SERVICES`] and append both
+//! slots in [`EngineServicesV3_0`]. The module checks the negotiated version,
 //! capability, and each slot before using the group. When the capability is
 //! clear, the [`EngineServices`] prefix is sufficient.
 //!
 //! Each successful mesh load gives the instance one Host-managed claim.
 //! Multiple claims may reference the same Runtime mesh. The Host validates
 //! the handle's kind, instance identity, slot, and generation on each release
-//! or draw. Copies of a handle share its claim. A release invalidates the
-//! handle immediately. The Host keeps meshes for accepted draws until those
-//! draws are consumed or discarded, including when a release occurs later
-//! in the same frame.
+//! or draw. Each handle identifies an instance claim, and multiple claims can
+//! share the underlying resource identity. Copying an ABI record borrows the
+//! same claim. Release immediately invalidates every copy of that record.
 //!
 //! Calls are synchronous and use the context lent for the active lifecycle
-//! call. Load and release are allowed in initialization and frame calls.
-//! Draw submission is allowed in frame calls. Service borrows cannot be
-//! deferred or used from destructors. On certified cleanup the Host revokes
-//! service access, invalidates the instance's handles, and releases its
-//! claims. On uncertified cleanup the Host retains its acquisitions under
-//! the lifecycle rules below. A service result does not certify module
-//! lifecycle cleanup.
+//! call. Load and release are allowed in initialization and simulation calls.
+//! Service borrows cannot be deferred or used from destructors. On certified
+//! cleanup the Host revokes service access, invalidates the instance's handles,
+//! and releases its claims. On uncertified cleanup the Host retains its
+//! acquisitions under the lifecycle rules below. A service result does not
+//! certify module lifecycle cleanup.
 //!
 //! # Render view
 //!
-//! ABI 2.0 requires [`GameModuleApi::render_view`]. The Host calls it once
+//! ABI 3.0 requires [`GameModuleApi::render_view`]. The Host calls it once
 //! per render frame after simulation updates and before preparing the scene.
 //! The operation borrows a live session token and writes a world-space view
 //! or an explicit absence into Host-owned storage. It uses no Host services.
+//!
+//! # Render extraction
+//!
+//! After view acquisition, the Host invokes [`GameModuleApi::collect_draws`]
+//! once for the frame. The module reads committed state and can emit mesh
+//! instances through the borrowed [`CollectMeshFn`] sink. The Host owns the
+//! collected data and keeps its meshes valid until the frame is consumed or
+//! discarded, including across renderer retries. The Host finishes the frame
+//! before resuming simulation. Neither side retains the other's sink or context.
 //!
 //! # Lifecycle and ownership
 //!
 //! Each provider owns its immutable table and keeps it valid for the session
 //! through shutdown. The Host owns its services context and any output
 //! storage it supplies. The module borrows the services table and context
-//! during initialization, frame execution, and shutdown, and may invoke
+//! during initialization, simulation, and shutdown, and may invoke
 //! permitted services synchronously during those calls.
 //! The Host serializes boundary calls on the main thread.
 //! Reentry into the module and deferred service calls are prohibited.
@@ -110,6 +117,8 @@
 //! | Run frame | [`INVALID_ARGUMENT`], [`FAILED`], [`PANICKED`] | The same token remains safe to destroy. The Host stops scheduling frames and must call shutdown once before unloading. |
 //! | Render view | [`OK`] | The view output is initialized and the token remains live. |
 //! | Render view | [`INVALID_ARGUMENT`], [`FAILED`], [`PANICKED`] | The output is untouched and the same token remains safe to destroy. The Host stops scheduling frames and must call shutdown once before unloading. |
+//! | Collect draws | [`OK`] | The token remains live. The Host can consume the collected draws if the sink completed successfully. |
+//! | Collect draws | [`INVALID_ARGUMENT`], [`FAILED`], [`PANICKED`] | The token remains safe to destroy. The Host discards the frame, stops scheduling frames, and must call shutdown once before unloading. |
 //! | Shut down | [`OK`], [`FAILED`], [`PANICKED`] | The token is consumed and module cleanup is complete. The Host may unload after completing its own cleanup. |
 //! | Any lifecycle operation | [`CLEANUP_INCOMPLETE`] | Cleanup or continued token validity cannot be established. The Host makes no further module calls and retains the library and state. A shutdown call still consumes the token. |
 //!
@@ -150,17 +159,17 @@ pub mod view;
 use core::ffi::c_void;
 
 /// Major version selected by the Game Module entry point.
-pub const ABI_MAJOR: u32 = 2;
+pub const ABI_MAJOR: u32 = 3;
 /// Lowest ABI minor version defined by this crate.
 pub const ABI_MIN_MINOR: u32 = 0;
 /// Highest ABI minor version defined by this crate.
 pub const ABI_MAX_MINOR: u32 = 0;
-/// NUL-terminated export name for the major-2 [`GameModuleEntryFn`].
-pub const GAME_MODULE_ENTRY_SYMBOL: &[u8] = b"pulsar_game_module_v2\0";
+/// NUL-terminated export name for the major-3 [`GameModuleEntryFn`].
+pub const GAME_MODULE_ENTRY_SYMBOL: &[u8] = b"pulsar_game_module_v3\0";
 
 /// The module lifecycle table supplies the optional gameplay catalog slot.
 pub const CAPABILITY_DESCRIBE_GAMEPLAY: u32 = 1 << 0;
-/// The Host services table supplies all three optional mesh slots.
+/// The Host services table supplies both optional mesh lifetime slots.
 pub const CAPABILITY_MESH_SERVICES: u32 = 1 << 0;
 
 /// Resource kind used in each mesh handle issued by the Host.
@@ -271,19 +280,20 @@ pub type ReportDiagnosticFn = unsafe extern "C" fn(
     message: Utf8View,
 ) -> Status;
 
-/// The required prefix of the ABI 2.0 Host-owned services table.
+/// The required prefix of the ABI 3.0 Host-owned services table.
 #[repr(C)]
 pub struct EngineServices {
     /// Size, version, and capabilities of the Host services table.
     pub header: TableHeader,
-    /// Required in ABI 2.0.
+    /// Required in ABI 3.0.
     pub report_diagnostic: Option<ReportDiagnosticFn>,
 }
 
 /// Identifies one mesh claim belonging to a Game Module instance.
 ///
 /// The Host issues handles. The module copies or returns them unchanged.
-/// Zeroed records are invalid, and copying a live record adds no claim.
+/// Zeroed records are invalid. A copy borrows the original claim and adds
+/// no claim. The same asset may have multiple distinct claims.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MeshHandle {
@@ -307,7 +317,7 @@ impl MeshHandle {
     };
 }
 
-/// A mesh draw submitted by value for the current frame.
+/// A mesh instance collected by value for the current render frame.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MeshDraw {
@@ -317,7 +327,7 @@ pub struct MeshDraw {
     pub model: [f32; 16],
 }
 
-/// Acquires a claim on a mesh by logical asset path during initialization or a frame.
+/// Acquires a claim on a mesh by logical asset path during initialization or simulation.
 ///
 /// Each successful load issues its own claim, including repeated loads of
 /// the same path. The path is borrowed for this call. The output belongs to
@@ -339,11 +349,10 @@ pub struct MeshDraw {
 pub type LoadMeshFn =
     unsafe extern "C" fn(context: *mut c_void, path: Utf8View, out_mesh: *mut MeshHandle) -> Status;
 
-/// Releases one mesh claim during initialization or a frame.
+/// Releases one mesh claim during initialization or simulation.
 ///
-/// Success invalidates all copies of this handle. Other claims and draws
-/// the Host already accepted keep their mesh available. Failure leaves the
-/// instance's claims unchanged.
+/// Success invalidates all copies of this handle. Other claims keep their
+/// mesh available. Failure leaves the instance's claims unchanged.
 ///
 /// | Result | Meaning |
 /// | --- | --- |
@@ -356,34 +365,35 @@ pub type LoadMeshFn =
 /// The caller uses the context lent by the Host on the main thread.
 pub type ReleaseMeshFn = unsafe extern "C" fn(context: *mut c_void, mesh: MeshHandle) -> Status;
 
-/// Submits one draw during a frame.
+/// Collects one mesh instance during [`CollectDrawsFn`].
 ///
 /// The Host copies the draw into the current frame's data in submission
-/// order. A successful submission remains available after the lifecycle call
-/// for rendering or discard. A failed submission adds no draw.
+/// order. A successful submission remains available for a successful render
+/// extraction. A failed submission adds no draw. If the sink fails with
+/// [`FAILED`] or [`PANICKED`], the Host discards the entire list even when the
+/// module later returns [`OK`]. An [`INVALID_ARGUMENT`] rejects that draw.
 ///
 /// | Result | Meaning |
 /// | --- | --- |
 /// | [`OK`] | The Host accepted the draw for this frame. |
-/// | [`INVALID_ARGUMENT`] | Service access is inactive, the lifecycle call is disallowed, the handle identifies no live claim of this instance, or the model matrix has a non-finite element. |
+/// | [`INVALID_ARGUMENT`] | The sink is inactive, the handle identifies no live claim of this instance, or the model matrix has a non-finite element. |
 /// | [`FAILED`] | The Host could not store the draw. |
 /// | [`PANICKED`] | The Host contained a panic and satisfied the failure postconditions. |
 ///
 /// # Safety
-/// The caller uses the context lent by the Host on the main thread.
-pub type SubmitDrawFn = unsafe extern "C" fn(context: *mut c_void, draw: MeshDraw) -> Status;
+/// The caller uses the sink context lent by the Host for the current
+/// extraction call, synchronously on the main thread.
+pub type CollectMeshFn = unsafe extern "C" fn(context: *mut c_void, draw: MeshDraw) -> Status;
 
-/// Host services extension for the optional ABI 2.0 mesh operations.
+/// Host services extension for the optional ABI 3.0 mesh operations.
 #[repr(C)]
-pub struct EngineServicesV2_0 {
+pub struct EngineServicesV3_0 {
     /// The required services prefix. Its header describes the provided table.
     pub base: EngineServices,
     /// Optional slot guarded by [`CAPABILITY_MESH_SERVICES`].
     pub load_mesh: Option<LoadMeshFn>,
     /// Optional slot guarded by [`CAPABILITY_MESH_SERVICES`].
     pub release_mesh: Option<ReleaseMeshFn>,
-    /// Optional slot guarded by [`CAPABILITY_MESH_SERVICES`].
-    pub submit_draw: Option<SubmitDrawFn>,
 }
 
 /// Creates one module-owned instance after validating the Host services table.
@@ -398,7 +408,7 @@ pub type InitializeFn = unsafe extern "C" fn(
     out_state: *mut *mut c_void,
 ) -> Status;
 
-/// Runs a frame on the live instance without consuming its token.
+/// Runs scheduled simulation work on the live instance without consuming its token.
 ///
 /// The Host supplies the token from successful initialization and valid
 /// service arguments for this call. The module allows shutdown after a frame
@@ -471,19 +481,36 @@ impl RenderViewOutput {
 pub type RenderViewFn =
     unsafe extern "C" fn(state: *const c_void, out_view: *mut RenderViewOutput) -> Status;
 
-/// The ABI 2.0 module-owned function table.
+/// Collects render instances from committed gameplay state.
+///
+/// The module may call the provided sink synchronously and may retain neither
+/// the sink nor its context. Extraction uses no Engine services.
+///
+/// # Safety
+/// The Host supplies the unchanged live session token and a valid non-null
+/// sink and context for this call. Calls are serialized on the main thread
+/// without reentry.
+pub type CollectDrawsFn = unsafe extern "C" fn(
+    state: *const c_void,
+    sink_context: *mut c_void,
+    sink: Option<CollectMeshFn>,
+) -> Status;
+
+/// The ABI 3.0 module-owned function table.
 #[repr(C)]
 pub struct GameModuleApi {
     /// Size, version, and capabilities of the module lifecycle table.
     pub header: TableHeader,
-    /// Required in ABI 2.0.
+    /// Required in ABI 3.0.
     pub initialize: Option<InitializeFn>,
-    /// Required in ABI 2.0.
+    /// Required in ABI 3.0.
     pub run_frame: Option<RunFrameFn>,
-    /// Required in ABI 2.0.
+    /// Required in ABI 3.0.
     pub shutdown: Option<ShutdownFn>,
-    /// Required in ABI 2.0.
+    /// Required in ABI 3.0.
     pub render_view: Option<RenderViewFn>,
+    /// Required in ABI 3.0.
+    pub collect_draws: Option<CollectDrawsFn>,
     /// Optional slot guarded by [`CAPABILITY_DESCRIBE_GAMEPLAY`].
     pub describe_gameplay: Option<DescribeGameplayFn>,
 }
@@ -550,7 +577,7 @@ pub struct GameModuleDescriptor {
     pub lifecycle: *const GameModuleApi,
 }
 
-/// Signature of the module export named `pulsar_game_module_v2`.
+/// Signature of the module export named `pulsar_game_module_v3`.
 ///
 /// The Host supplies an inclusive minor version range and the byte capacity
 /// of an aligned, exclusively writable descriptor buffer. An inverted range,

@@ -52,7 +52,7 @@ impl TickGameRules for TriangleRules {
         };
         let queued = ctx
             .create(Player::default(), Transform::IDENTITY)
-            .and_then(|()| ctx.create(Spinner::default(), spinner_transform));
+            .and_then(|()| ctx.create(Spinner, spinner_transform));
         if let Err(error) = queued {
             let message = error.to_string();
             let _ = ctx
@@ -87,27 +87,32 @@ impl EntityBehavior for Player {}
 
 #[derive(Default, Entity)]
 #[entity(tick)]
-struct Spinner {
-    mesh: Option<MeshHandle>,
-    has_ticked: bool,
-}
+struct Spinner;
 
 impl EntityBehavior for Spinner {
     fn init(&mut self, ctx: &mut InitContext<'_>) -> Result<(), InitError> {
-        let services = ctx.services();
-        let mesh = services.load_mesh(TRIANGLE_MESH).map_err(|error| {
+        let mesh = ctx.services().load_mesh(TRIANGLE_MESH).map_err(|error| {
             InitError::new(format!("Could not load mesh {TRIANGLE_MESH:?} ({error})"))
         })?;
-        self.mesh = Some(mesh);
+        if let Err(mesh) = ctx.assign_mesh(mesh) {
+            ctx.services().release_mesh(mesh).map_err(|(_, error)| {
+                InitError::new(format!(
+                    "Could not release mesh {TRIANGLE_MESH:?} ({error})"
+                ))
+            })?;
+            return Err(InitError::new("Could not assign Spinner's mesh"));
+        }
         let message = format!("Spinner loaded mesh {TRIANGLE_MESH:?}");
-        let _ = services.report(DiagnosticLevel::Info, module_path!(), &message);
+        let _ = ctx
+            .services()
+            .report(DiagnosticLevel::Info, module_path!(), &message);
         Ok(())
     }
 }
 
 impl TickEntity for Spinner {
     fn tick(&mut self, ctx: &mut TickContext<'_>) {
-        let (Some(mesh), Some(id)) = (self.mesh, ctx.entity_id()) else {
+        let Some(id) = ctx.entity_id() else {
             return;
         };
         let delta = ctx.delta().as_secs_f32();
@@ -115,15 +120,5 @@ impl TickEntity for Spinner {
             return;
         };
         transform.rotation = Quat::from_rotation_z(delta) * transform.rotation;
-        let transform = *transform;
-
-        let services = ctx.services();
-        if let Err(error) = services.draw_mesh(mesh, transform) {
-            let message = format!("Could not draw mesh {TRIANGLE_MESH:?} ({error})");
-            let _ = services.report(DiagnosticLevel::Error, module_path!(), &message);
-        } else if !self.has_ticked {
-            let _ = services.report(DiagnosticLevel::Info, module_path!(), "Spinner ticked");
-            self.has_ticked = true;
-        }
     }
 }

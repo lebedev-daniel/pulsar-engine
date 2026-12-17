@@ -108,6 +108,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 concrete_type: ::core::any::TypeId::of::<#ident>,
                 init: #support::init_entity::<#ident>,
                 tick: #tick,
+                draw: #support::draw_entity::<#ident>,
             };
         };
     })

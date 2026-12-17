@@ -94,7 +94,7 @@ the Runtime directly.
 | `pulsar-host` | `pulsar-engine/host` | Owns the window and event loop, manages the Runtime and Game Module lifecycle, and adapts ABI services and view acquisition to the Runtime. |
 | `pulsar-runtime` | `pulsar-engine/runtime` | Owns active subsystems and coordinates initialization, resource loading, mesh claims, frame execution, and shutdown. |
 | `pulsar-renderer` | `pulsar-engine/renderer` | Owns graphics device and surface state, mesh data, and GPU geometry. Accepts mesh draws and records, submits, and presents frames. |
-| `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of ABI 2.0, including session ownership and gameplay dispatch. |
+| `pulsar-sdk` | `pulsar-sdk/` | Provides the Game Module side of the ABI, including session ownership and gameplay dispatch. |
 | `pulsar-cli` | `pulsar-cli/` | Builds, stages, and launches applications as a Cargo subcommand. |
 | `triangle-example` | `examples/triangle` | Contains the Launcher and a Game Module that draws a rotating mesh from a GameRules-selected view. |
 
@@ -115,8 +115,9 @@ content with the Launcher and Game Module. The Launcher passes its own
 executable directory to the Host as the application root. The Game Module
 links the SDK and exports the ABI entry point from a separate `game` `cdylib`
 target. The module starts with an empty World and default GameRules. The
-rules create a `Player` and `Spinner` on the first step. The Spinner logs the
-mesh load and submits its rotated World transform on each subsequent step.
+rules create a `Player` and `Spinner` on the first step. The Spinner assigns
+its mesh during initialization and rotates its World transform during
+simulation. The SDK extracts its render instance from committed state.
 GameRules selects the view from the Player's camera. See the
 [build and staging instructions](../../README.md#getting-started).
 
@@ -165,52 +166,36 @@ interfaces and communicate with the Game Module through `pulsar-api`.
 ### Engine API and module compatibility
 
 The Engine API is the low-level binary interoperability contract in
-`pulsar-api`. ABI 2.0 defines C-compatible layouts and calling conventions,
+`pulsar-api`. The ABI defines C-compatible layouts and calling conventions,
 versioned function tables, status codes, and an opaque module state token.
 The Host supplies the services table for reporting diagnostics with a severity,
 target, and message. The module supplies the lifecycle table for initialization,
-frame execution, view acquisition, and consuming shutdown. The module can
-advertise gameplay catalog discovery and the Host can advertise mesh services.
+simulation, view acquisition, render extraction, and consuming shutdown. The
+module can advertise gameplay catalog discovery and the Host can advertise
+mesh lifetime services.
 Runtime subsystems expose native Rust
 interfaces to the Host and keep their implementation types private. The
 ABI declarations are internal to the boundary adapters. The
 [ABI declarations and contracts](../../pulsar-engine/api/src/lib.rs) specify
 the signatures, ownership rules, and status values.
 
-The Host and module negotiate compatibility for every load. For major 2,
-the Host calls `pulsar_game_module_v2` and passes its supported minor
-version range and the size of a caller-owned descriptor buffer. The module
-selects the highest mutually supported minor version within that major and
-reports the agreed version and its lifecycle table. The Host validates the
-version, table size, and required entries. The module performs the same
-checks on the Host services table before initializing game state.
-Compatible minor revisions may append function table entries while preserving
-the layouts and semantics of existing types, including records passed by
-value, and existing callback signatures. A consumer reads and validates the
-fixed table header before accessing the available prefix through raw pointers.
-It checks the advertised capability, slot bounds, alignment, and pointer
-before calling an optional entry. Incompatible revisions require a new major
-version and entry point. The current Host and SDK use ABI 2.0. Updating from
-major 1 requires rebuilding and staging both the Launcher and the Game Module.
+The Host and module negotiate compatibility for every load. They validate
+the required table entries and verify optional capabilities before using
+them. Compatible minor revisions may extend a table while preserving the
+layouts and semantics of existing types and callbacks. Incompatible revisions
+require a new major version and entry point. The current Host and SDK use
+ABI 3.0. An upgrade from a previous major requires rebuilding and staging
+both the Launcher and the Game Module.
 
-ABI 2.0 groups `load_mesh`, `release_mesh`, and `submit_draw` under one
-Host capability. The Host advertises the capability and supplies the full
-services extension. The SDK validates all three mesh slots when the capability
-is present. Without the capability, mesh calls return `MeshError::Unavailable`.
-
-The mesh contract allows loading and releasing during initialization and
-frame execution, and draw submission during frame execution. Each
-successful load produces a separate claim for its instance. The handle
-carries a kind, instance identity, slot, and generation. The Host
-validates those fields on release and submission. A draw carries a handle
-and a finite column-major mesh-local-to-world model matrix by value. The
-Host clears its draw buffer before each frame call, copies accepted draws in
-submission order, and passes the buffer to the Runtime after a
-successful frame call. Release invalidates the module's handle immediately.
-The Host defers the Runtime release until initialization succeeds, the
-Runtime finishes the frame, or certified cleanup discards the frame data.
-On unverified cleanup the Host revokes service access and retains its claims
-and draw data.
+Each successful mesh load gives the module instance a separate claim. The
+Host owns the claim records and validates instance identity and liveness
+when resolving or releasing a claim. Load and release are initialization
+and simulation operations. Render extraction uses a scoped collection
+interface that can resolve claims for the frame. Accepted frame data belongs
+to the Host. The Host keeps its mesh references valid until the Runtime
+finishes with them, including across rendering retries, or the Host discards
+the frame. Release invalidates the module's claim immediately. On unverified
+cleanup the Host revokes access and retains the claims and frame data.
 
 View acquisition borrows the live module token and copies the result into
 Host-owned storage. The C record carries a projection tag, pose, and
@@ -221,7 +206,7 @@ view for the Runtime and keeps the snapshot for the current render frame.
 
 Each side keeps its function table valid for the duration of the module
 session, including shutdown. The module borrows the Host services and context
-during initialization, frame execution, and shutdown. The Host may use the
+during initialization, simulation, and shutdown. The Host may use the
 opaque instance token from successful initialization until shutdown consumes
 it. The module owns that state, including the SDK session, registry, and active
 gameplay World.
@@ -247,8 +232,8 @@ lifetime of service borrows explicit.
 ### Engine SDK
 
 The Engine SDK in `pulsar-sdk` is the public Rust interface for Game Module
-development. Its ABI major 2 adapter negotiates discovery, owns the private
-module session, receives Host frame timing, and consumes the token at
+development. Its ABI adapter negotiates discovery, owns the private
+module session, receives gameplay dispatch timing, and consumes the token at
 shutdown. A Game Module declares `pulsar_sdk::export_game_module!()` once
 in its `cdylib` crate root. The declaration defines the ABI export in that
 library. The SDK lends `Services` only for the active lifecycle call and
@@ -291,16 +276,13 @@ The Host owns the lifecycle of the library and module instance.
    instance. The module keeps ownership of its state and gives the Host an
    opaque instance token. On failure, the module drops its partial state
    and the Host rolls back the instance's Runtime acquisitions.
-3. **Run frames.** The Host processes platform events and calls the module
-   once per scheduled gameplay frame with a frame index, monotonic elapsed
-   time since initialization, and time since the previous frame call. The
-   first frame's delta is zero. After simulation work, the Host pulls the
-   game's view once and drives Runtime rendering when presentation is
-   available. The current Host schedules a gameplay frame
-   for each redraw of a visible, nonzero-sized window and requests another
-   redraw after the frame. The Host controls scheduling and the module decides
-   what happens in the game. Fixed simulation steps and background ticking
-   are separate design decisions.
+3. **Run frames.** The Host controls scheduling and supplies timing for
+   simulation dispatch. A render frame can follow zero or more simulation
+   steps. After those steps commit, the Host acquires the game's view and
+   collects render instances from the same committed World. It passes both
+   to the Runtime and completes or discards the frame before resuming
+   simulation. Fixed simulation steps and background ticking are separate
+   design decisions.
 4. **Shut down.** Stop new frame calls and drain in-flight work. Call
    shutdown once for a live instance while its library and the Runtime are
    available. After a frame failure, call shutdown only if the result
@@ -536,12 +518,23 @@ allocated, borrowed, and destroyed inside the Game Module.
 Each entity is an ordinary Rust object with its own state and behavior.
 Traits define lifecycle callbacks. Entities compose smaller values and
 delegate behavior to them, such as a door and chest each owning a lock.
-The World stores common data in its own records, including the transform,
-activation state, type registration, and authored identity when present.
-Engine subsystems own their resources. Entities can store typed engine
-service handles as those interfaces become available. Subsystems can
-organize their data for batch processing. The renderer's internal scene
-representation is independent of the gameplay World.
+The World owns common entity state, including the authoritative transform,
+simulation activation, type registration, and optional authored identity
+and mesh association. A mesh association lasts with the entity until it is
+changed or the entity is destroyed. Entities without a mesh can exist, and
+entities with paused simulation remain eligible for rendering. Draw callbacks
+can choose which render instances to contribute, including when the entity
+has no assigned mesh.
+
+Engine subsystems own their resources. In the SDK, a `MeshHandle` represents
+one owned claim on a mesh. Multiple claims can share the same loaded asset.
+Assigning a mesh moves release responsibility to the World. A draw borrows
+the claim. Removing an entity or rolling back its failed initialization
+releases its assigned claim through the active services. A failed release
+leaves the claim with the Host for certified cleanup. During certified
+session shutdown, the module drops gameplay state and the Host releases
+remaining claims. Destructors have no service access. Claims belong to one
+module instance and a future replacement acquires its own claims.
 
 ### Identity and storage
 
@@ -590,22 +583,25 @@ an unloaded World has no resolver. Runtime handles and raw slot keys stay
 inside the module. A future ABI that exposes live entities would need its
 own session identity.
 
-In a callback the SDK temporarily takes the current entity's boxed value
-out of its record. A guard restores it on normal return and unwind.
+During initialization and ticking the SDK temporarily takes the current
+entity's boxed value out of its record. A guard restores it on normal return
+and unwind.
 The entity has `&mut self`, and the context provides short borrows of the
 World. Typed lookup of the checked-out value returns `None`. Its transform
 and identity remain available through the context. A switch can resolve a
 door handle, update the door, then end the borrow before accessing another
 entity. If the door has been removed, the stale handle resolves to `None`.
-GameRules are stored separately and borrow the World directly.
+GameRules are stored separately and borrow the World directly. During render
+extraction the entity and its World are borrowed together from committed state.
 
 ### Registration and public Rust interfaces
 
 `pulsar_sdk::prelude` exposes the gameplay traits, derives, contexts,
 identifiers, `Transform`, and its `glam` math types. `Entity` and `GameRules`
 are `'static` traits with a `TYPE_ID` constant of their respective ID type.
-`EntityBehavior: Entity` provides a default successful
-`init(&mut self, &mut InitContext<'_>) -> Result<(), InitError>`.
+`EntityBehavior: Entity` provides a default successful initialization and
+an overridable draw callback. The standard draw collects the assigned mesh
+with the entity's authoritative world transform when a mesh is present.
 `TickEntity: EntityBehavior` requires `tick(&mut self, &mut TickContext<'_>)`.
 `GameRulesBehavior: GameRules` and
 `TickGameRules: GameRulesBehavior` use the corresponding signatures.
@@ -700,18 +696,13 @@ impl TickEntity for Door {
 `translation: Vec3`, `rotation: Quat`, and `scale: Vec3` and provides
 `Transform::IDENTITY`. The SDK constructs `World` and its contexts.
 
-`InitContext` exposes `entity_id`, `map_id`, `resolve_map_entity`,
-`transform_mut` for the current entity, and `services`. `TickContext`
-exposes `entity_id`, `tick_index`, `delta`, `world`, `world_mut`, and
-`services`. In GameRules callbacks, `entity_id` and `InitContext::transform_mut`
-return `None`. `Services::report` borrows diagnostic text and translates ABI
-results into `ServiceError`. `Services::load_mesh` and `Services::release_mesh`
-manage a mesh claim during initialization or frame execution. Gameplay code
-can copy a `MeshHandle` to refer to the same claim. During a frame,
-`Services::draw_mesh` submits the handle with a `Transform`. The SDK normalizes
-the rotation and converts scale, rotation, and translation to a finite
-column-major model matrix. Mesh calls return `MeshError` on failure.
-`InitError::new` takes a message and owns it.
+`InitContext` exposes current-entity initialization, including assigning an
+owned mesh claim. `TickContext` exposes simulation timing, mutable World
+access, structural commands, and scoped services. `DrawContext` exposes the
+entity and World through shared borrows and offers frame-scoped collection of
+mesh instances. Draw callbacks leave simulation state intact and issue no
+GPU commands. The SDK and Host can change how they dispatch and transfer
+instances while preserving those responsibilities and frame lifetimes.
 
 The tick context exposes three structural operations.
 
@@ -751,16 +742,16 @@ concrete game objects.
 | --- | --- |
 | Prepare | The startup adapter creates an empty World and constructs its default GameRules if present. Future map loading will validate records, reserve authored identities, construct entity values, and resolve references in a candidate World. |
 | Initialize | Run GameRules `init`, then entity `init` in `MapEntityId` order. Initialization can resolve authored references and change the current entity's transform. Peer gameplay state is available during `tick`. Publish only after all initialization succeeds. An ordinary failure drops the candidate. A failed replacement leaves the active World in place. |
-| Tick | Run tick-enabled GameRules first, then active tick-enabled entities in insertion order. The schedule contains only eligible entities. Reactivation appends the entity. The adapter submits one simulation step per ABI `run_frame`, including the first zero delta. Tick timing and index are simulation values. The Host controls scheduling independently of render presentation. Fixed steps and catch-up remain open. |
+| Tick | Run tick-enabled GameRules first, then active tick-enabled entities in insertion order. Reactivation appends the entity to the tick schedule. Tick timing and index are simulation values. The Host controls scheduling independently of render presentation. |
 | Commit | Apply structural commands in submission order after the step. An entity queued for removal can still resolve and tick during that step. Removal invalidates the handle at commit. A later command for a just-removed entity has no effect. Newly initialized entities can tick in the next step. An ordinary runtime creation failure drops the candidate entity and reports a diagnostic. Other queued commands can continue. |
 | View selection | GameRules reads the committed World through `ViewContext` and determines the game's optional view. View selection runs once per render frame after simulation updates and before renderer preparation. The view query runs independently of tick count. |
-| Unload | Stop dispatch, dispose of pending values, invalidate World lookups, drop entities, then drop GameRules. A replacement gets a fresh World identity. Owned Rust state uses `Drop`. Any future service-dependent cleanup needs a contract while services remain available. |
+| Render extraction | Collect render instances once per frame from committed World state, independently of simulation participation. The Host passes frame data to the Runtime after successful extraction. |
+| Unload | Stop dispatch, dispose of pending values, invalidate World lookups, drop entities, then drop GameRules. A replacement gets a fresh World identity. Release resources through the applicable lifecycle contract while their owners are available. |
 
 In the triangle example, `Spinner::init` acquires its mesh claim during the
 first frame's commit. On later steps, `Spinner::tick` rotates its World
-transform and submits the draw. `TriangleRules` resolves the Player and its
-World transform to compute the frame's view. The Host releases the remaining
-mesh claim on certified shutdown.
+transform. Standard rendering collects its mesh. `TriangleRules` resolves the
+Player and its World transform to compute the frame's view.
 
 The ABI adapter contains unwinding panics and follows the existing
 operation-specific cleanup guarantees. A frame failure permits shutdown
@@ -770,12 +761,12 @@ and retains the library and state under the ABI rules.
 
 ### Gameplay implementation sequence
 
-The SDK implements ABI major 2 negotiation, scoped diagnostics and mesh
-services, view acquisition, token ownership, and cleanup. It includes World
-storage, typed borrows, entity scheduling, and entity registration with property descriptors
-and map-record construction adapters. It initializes and runs the registered
-default GameRules and supports catalog discovery for entity and GameRules
-registrations. The Host loads the module and drives its lifecycle.
+The SDK implements ABI negotiation, scoped diagnostics and mesh services,
+view acquisition, render extraction, token ownership, and cleanup. It includes
+World storage, typed borrows, entity scheduling, and entity registration with
+property descriptors and map-record construction adapters. It initializes and
+runs the registered default GameRules and supports catalog discovery for entity
+and GameRules registrations. The Host loads the module and drives its lifecycle.
 Startup content operations and the standalone Map Editor are separate
 implementation steps.
 
@@ -802,7 +793,11 @@ responsibilities of each technology.
 
 The Runtime supplies an optional `RenderView` and a borrowed slice of scene
 draws to the Renderer. Standalone tools can supply views from their own
-viewports. `RenderView` and `Projection` are shared native Rust values.
+viewports. Gameplay extraction supplies a single frame snapshot for the
+Renderer to reuse across passes and retries. The Renderer owns culling,
+batching, render passes, and graphics device state. Its scene representation
+is independent of the gameplay World. `RenderView` and `Projection` are
+shared native Rust values.
 View data crossing the Game Module boundary requires a representation in the
 versioned C ABI. A `RenderView` contains a world-space origin, quaternion
 orientation, and perspective or orthographic projection. Perspective uses a
@@ -824,9 +819,8 @@ borrowed positions, linear RGB colors, and mesh-local indices.
 The Renderer skips scene draws when the view is absent or invalid. Invalid
 views produce a diagnostic. When presentation is available, the Renderer
 still clears the surface and presents the frame. The Host discards consumed
-or skipped draws and completes deferred mesh releases. GameRules is the
-source of the game view. Standalone tools supply their own views through
-the native Runtime interface.
+or skipped draws. GameRules is the source of the game view. Standalone tools
+supply their own views through the native Runtime interface.
 
 The Runtime mounts `content/` under the application root and loads
 `shaders/triangle.wgsl` as a `ShaderSource` through the resource manager when

@@ -4,11 +4,14 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use glam::{Mat4, Quat, Vec4};
+use pulsar_api::{MeshDraw, Status};
 use slotmap::{SlotMap, new_key_type};
 
 use super::registry::{EntityRegistration, GameRulesInstance, Registry};
 use super::{Entity, EntityBehavior, EntityTypeId, InitError, MapEntityId, MapId, Transform};
-use crate::{DiagnosticLevel, Services};
+use crate::services::mesh_result;
+use crate::{DiagnosticLevel, MeshError, MeshHandle, Services};
 
 new_key_type! {
     struct EntityKey;
@@ -54,6 +57,7 @@ struct EntityRecord {
     value: Option<Box<dyn Any>>,
     registration: &'static EntityRegistration,
     transform: Transform,
+    mesh: Option<MeshHandle>,
     active: bool,
     map_entity_id: Option<MapEntityId>,
     serial: u64,
@@ -116,6 +120,7 @@ impl World {
         Some(self.record(id)?.registration.id)
     }
 
+    /// Returns the entity's simulation activation flag.
     pub fn is_active(&self, id: EntityId) -> Option<bool> {
         Some(self.record(id)?.active)
     }
@@ -136,6 +141,11 @@ impl World {
 
     pub fn transform_mut(&mut self, id: EntityId) -> Option<&mut Transform> {
         Some(&mut self.record_mut(id)?.transform)
+    }
+
+    /// Borrows the entity's assigned mesh claim, if it has one.
+    pub fn mesh(&self, id: EntityId) -> Option<&MeshHandle> {
+        self.record(id)?.mesh.as_ref()
     }
 
     fn record(&self, id: EntityId) -> Option<&EntityRecord> {
@@ -176,7 +186,7 @@ impl World {
         tick_index: u64,
         delta: Duration,
         services: &mut Services<'_>,
-    ) {
+    ) -> Result<(), MeshError> {
         if let Some(game_rules) = game_rules
             && let Some(tick) = game_rules.registration.tick
         {
@@ -215,14 +225,28 @@ impl World {
 
         while let Some(command) = self.commands.pop_front() {
             match command {
-                Command::Create(entity) => self.create(entity, services),
-                Command::Remove(id) => self.remove(id),
+                Command::Create(entity) => self.create(entity, services)?,
+                Command::Remove(id) => self.remove(id, services)?,
                 Command::SetActive(id, active) => self.set_active(id, active),
             }
         }
+        Ok(())
     }
 
-    fn create(&mut self, entity: NewEntity, services: &mut Services<'_>) {
+    pub(crate) fn collect_draws(&self, submit: &mut dyn FnMut(MeshDraw) -> Status) {
+        for id in self.entities() {
+            let record = &self.records[id.key];
+            let value = record.value.as_deref().expect("committed entity value");
+            let mut context = DrawContext {
+                world: self,
+                entity_id: id,
+                submit,
+            };
+            (record.registration.draw)(value, &mut context);
+        }
+    }
+
+    fn create(&mut self, entity: NewEntity, services: &mut Services<'_>) -> Result<(), MeshError> {
         // SlotMap uses a u32 slot index and reserves one slot for its sentinel.
         let Some(serial) = self
             .last_serial
@@ -235,13 +259,14 @@ impl World {
                 module_path!(),
                 "entity storage exhausted",
             );
-            return;
+            return Ok(());
         };
 
         let key = self.records.insert(EntityRecord {
             value: Some(entity.value),
             registration: entity.registration,
             transform: entity.transform,
+            mesh: None,
             active: true,
             map_entity_id: None,
             serial,
@@ -259,14 +284,16 @@ impl World {
                 }
             }
             Err(error) => {
-                self.remove(id);
+                let removed = self.remove(id, services);
                 let _ = services.report(
                     DiagnosticLevel::Error,
                     entity.registration.path,
                     &error.to_string(),
                 );
+                removed?;
             }
         }
+        Ok(())
     }
 
     fn initialize(&mut self, id: EntityId, services: &mut Services<'_>) -> Result<(), InitError> {
@@ -284,9 +311,9 @@ impl World {
         init(value, &mut context)
     }
 
-    fn remove(&mut self, id: EntityId) {
+    fn remove(&mut self, id: EntityId, services: &mut Services<'_>) -> Result<(), MeshError> {
         if self.record(id).is_none() {
-            return;
+            return Ok(());
         }
         let record = self
             .records
@@ -299,6 +326,12 @@ impl World {
             self.schedule.retain(|entry| *entry != id);
         }
         self.discard(record.value.expect("entity value restored before commit"));
+        if let Some(mesh) = record.mesh {
+            // If release fails, the Host still owns the claim and will reclaim
+            // it after certified shutdown. Abort the simulation call.
+            services.release_mesh(mesh).map_err(|(_, error)| error)?;
+        }
+        Ok(())
     }
 
     fn set_active(&mut self, id: EntityId, active: bool) {
@@ -377,6 +410,22 @@ impl<'a> InitContext<'a> {
         self.world.transform_mut(self.entity_id?)
     }
 
+    /// Moves a loaded claim into the initializing entity's empty mesh slot.
+    ///
+    /// Returns the claim to the caller if this is GameRules initialization or
+    /// the slot is already occupied. The World releases assigned claims when
+    /// it removes the entity, including after an ordinary initialization failure.
+    pub fn assign_mesh(&mut self, mesh: MeshHandle) -> Result<(), MeshHandle> {
+        let Some(record) = self.entity_id.and_then(|id| self.world.record_mut(id)) else {
+            return Err(mesh);
+        };
+        if record.mesh.is_some() {
+            return Err(mesh);
+        }
+        record.mesh = Some(mesh);
+        Ok(())
+    }
+
     pub fn services(&mut self) -> &mut Services<'a> {
         &mut self.services
     }
@@ -442,7 +491,8 @@ impl<'a> TickContext<'a> {
         self.queue_for_live_entity(id, Command::Remove(id))
     }
 
-    /// Queues a change to activation. Reactivation appends the entity to the tick schedule.
+    /// Queues a change to simulation activation. Reactivation appends a
+    /// tick-enabled entity to the tick schedule.
     pub fn set_active(&mut self, id: EntityId, active: bool) -> Result<(), CommandError> {
         self.queue_for_live_entity(id, Command::SetActive(id, active))
     }
@@ -457,5 +507,61 @@ impl<'a> TickContext<'a> {
             .ok_or(CommandError::InvalidEntity(id))?;
         self.world.commands.push_back(command);
         Ok(())
+    }
+}
+
+/// Read-only access to committed gameplay state and a scoped frame collector.
+pub struct DrawContext<'a> {
+    world: &'a World,
+    entity_id: EntityId,
+    submit: &'a mut dyn FnMut(MeshDraw) -> Status,
+}
+
+impl<'a> DrawContext<'a> {
+    pub fn entity_id(&self) -> EntityId {
+        self.entity_id
+    }
+
+    pub fn world(&self) -> &'a World {
+        self.world
+    }
+
+    pub fn transform(&self) -> &'a Transform {
+        &self.world.records[self.entity_id.key].transform
+    }
+
+    pub fn mesh(&self) -> Option<&'a MeshHandle> {
+        self.world.mesh(self.entity_id)
+    }
+
+    /// Collects the entity's assigned mesh at its world transform, if present.
+    pub fn draw_assigned_mesh(&mut self) -> Result<(), MeshError> {
+        match self.mesh() {
+            Some(mesh) => self.draw_mesh(mesh, *self.transform()),
+            None => Ok(()),
+        }
+    }
+
+    /// Collects a mesh instance with the supplied mesh-local-to-world transform.
+    ///
+    /// The frame borrows the claim. The SDK normalizes the rotation and
+    /// validates the resulting model matrix before passing it to the Host.
+    pub fn draw_mesh(&mut self, mesh: &MeshHandle, transform: Transform) -> Result<(), MeshError> {
+        let rotation = Vec4::from(transform.rotation)
+            .try_normalize()
+            .filter(|rotation| rotation.is_normalized())
+            .ok_or(MeshError::InvalidTransform)?;
+        let model = Mat4::from_scale_rotation_translation(
+            transform.scale,
+            Quat::from_vec4(rotation),
+            transform.translation,
+        );
+        if !model.is_finite() {
+            return Err(MeshError::InvalidTransform);
+        }
+        mesh_result((self.submit)(MeshDraw {
+            mesh: mesh.0,
+            model: model.to_cols_array(),
+        }))
     }
 }
