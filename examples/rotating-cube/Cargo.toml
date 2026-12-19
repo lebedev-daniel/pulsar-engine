@@ -1,0 +1,22 @@
+[package]
+name = "rotating-cube-example"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[package.metadata.pulsar]
+launcher = "rotating-cube-launcher"
+content = "../../content"
+
+[lib]
+name = "rotating_cube_game"
+crate-type = ["cdylib"]
+path = "src/game.rs"
+
+[[bin]]
+name = "rotating-cube-launcher"
+path = "src/launcher.rs"
+
+[dependencies]
+pulsar-host = { path = "../../pulsar-engine/host" }
+pulsar-sdk = { path = "../../pulsar-sdk" }

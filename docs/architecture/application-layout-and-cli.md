@@ -26,14 +26,16 @@ the application root from its own executable directory and passes it to the
 native Host API. Applications using the native Host API can prepare the tree
 independently and supply their own resolved root. CLI use is optional.
 
-The `triangle-example` package is the default workspace member and the sole
-Pulsar application in the workspace. Its Cargo package metadata points to
-the shared `content/` directory at the repository root. The CLI stages that
-content with the Launcher and Game Module. The Launcher passes its own
-executable directory as the application root. The Game Module links the SDK
-and exports the ABI entry point from a separate `game` `cdylib` target. See
-the [build and staging instructions](../../README.md#getting-started) and
-the [Triangle gameplay example](gameplay-world.md#triangle-example).
+The `triangle-example` package is the default Cargo workspace member. The
+workspace also includes `rotating-cube-example`. Select the application with
+`--package` when invoking the Pulsar CLI from the workspace root. Both
+packages point to the shared `content/` directory at the repository root.
+The CLI stages that content with the Launcher and Game Module. Each
+Launcher passes its executable directory as the application root, and
+each Game Module exports the SDK's ABI entry point from a `cdylib`. The
+cube package uses distinct Cargo target names to avoid artifact collisions.
+See the [build and staging instructions](../../README.md#getting-started)
+and the [Triangle gameplay example](gameplay-world.md#triangle-example).
 
 ## Standard developer workflow
 
