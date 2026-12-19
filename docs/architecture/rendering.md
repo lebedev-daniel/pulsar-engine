@@ -59,6 +59,12 @@ bind group and recreates them with its other device resources. The Renderer
 creates meshes from borrowed positions, linear RGB colors, and mesh-local
 indices.
 
+When drawing meshes, the forward pass clears its `Depth32Float` attachment
+to `1.0` and uses `LessEqual` depth testing with writes enabled. Nearer
+fragments occlude farther ones, and later draws win at equal depth. The pass
+discards the depth contents after use. The Renderer reuses the attachment
+while the acquired surface texture dimensions and graphics device match.
+
 At initialization the Renderer requests `shaders/triangle.wgsl`. The
 Runtime loads it as a `ShaderSource` through the
 [resource manager](resources-and-vfs.md#loaded-resources). The Renderer

@@ -29,6 +29,7 @@ const BACKGROUND: wgpu::Color = wgpu::Color {
     b: 0.07,
     a: 1.0,
 };
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Owns the graphics resources for a single window.
 pub struct Renderer {
@@ -240,8 +241,8 @@ impl Renderer {
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let viewport = texture.texture.size();
         let mesh_pipeline = if let Some(render_view) = render_view {
-            let viewport = texture.texture.size();
             match view::view_projection(render_view, viewport.width, viewport.height) {
                 Ok(view_projection) if !draws.is_empty() => {
                     self.validate_draws(draws)?;
@@ -259,6 +260,37 @@ impl Renderer {
                     None
                 }
             }
+        } else {
+            None
+        };
+        let depth_stencil_attachment = if mesh_pipeline.is_some() {
+            let depth_view = match &mut self.gpu.depth_view {
+                Some(view) if view.texture().size() == viewport => view,
+                slot => slot.insert(gpu_operation(&self.gpu.device, || {
+                    self.gpu
+                        .device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("Forward pass depth buffer"),
+                            size: viewport,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: DEPTH_FORMAT,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            view_formats: &[],
+                            texture_binding_view_dimension: None,
+                        })
+                        .create_view(&wgpu::TextureViewDescriptor::default())
+                })?),
+            };
+            Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            })
         } else {
             None
         };
@@ -280,6 +312,7 @@ impl Renderer {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
+                depth_stencil_attachment,
                 ..Default::default()
             });
             if let Some(mesh_pipeline) = mesh_pipeline {
@@ -321,6 +354,7 @@ enum Frame {
 
 struct Gpu {
     mesh_pipeline: MeshPipeline,
+    depth_view: Option<wgpu::TextureView>,
     geometry: GeometryStore,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -369,6 +403,7 @@ impl Gpu {
         let mesh_pipeline = MeshPipeline::new(&device, mesh_shader_source)?;
         Ok(Self {
             mesh_pipeline,
+            depth_view: None,
             geometry,
             adapter,
             device,

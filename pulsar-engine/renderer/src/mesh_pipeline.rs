@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 
-use crate::{DrawCommand, GeometryVertex, Mat4, RenderError, gpu_operation};
+use crate::{DEPTH_FORMAT, DrawCommand, GeometryVertex, Mat4, RenderError, gpu_operation};
 
 const MODEL_STRIDE: usize = size_of::<[f32; 16]>();
 const VIEW_UNIFORM_SIZE: usize = size_of::<[f32; 16]>();
@@ -93,7 +93,13 @@ impl MeshPipeline {
                         })],
                     }),
                     primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
                     cache: None,
